@@ -1612,8 +1612,9 @@ async function deleteJob(jobId) {
 byId("deleteButton").addEventListener("click", () => deleteJob(state.selectedId));
 
 byId("shareButton").addEventListener("click", async () => {
-  const artifactId = byId("shareButton").dataset.artifactId;
-  if (!artifactId) return;
+  const button = byId("shareButton"), artifactId = button.dataset.artifactId;
+  if (!artifactId || button.disabled) return;
+  button.disabled = true;
   try {
     const result = await api(`/api/artifacts/${encodeURIComponent(artifactId)}/shares`, {
       method: "POST", json: { ttlSeconds: 86400 },
@@ -1623,6 +1624,7 @@ byId("shareButton").addEventListener("click", async () => {
     openDialog(byId("shareDialog"));
     await loadShares();
   } catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
 });
 byId("copyShare").addEventListener("click", async () => {
   try {

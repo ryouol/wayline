@@ -173,6 +173,50 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const outcome of ["success", "creation-failure", "inventory-failure"]) {
+    const h = harness(), pending = deferred(), inventory = deferred();
+    const button = h.node("shareButton"), click = button.events.get("click");
+    button.dataset.artifactId = "art-test";
+    let sequence = 0;
+    h.context.crypto.randomUUID = () => `share-${++sequence}`;
+    h.context.respond = (path, options) => {
+      if (path === "/api/artifacts/art-test/shares" && options.method === "POST") return pending.promise;
+      if (path.startsWith("/api/shares")) return inventory.promise;
+      throw new Error(`Unexpected request: ${path}`);
+    };
+    const first = click(), repeated = click();
+    assert.equal(h.requests.filter((request) => request.method === "POST").length, 1,
+      "Repeated Share activation must not create separate links while a request is pending");
+    await repeated;
+    assert.equal(button.disabled, true);
+    h.context.showApp(user, "csrf", allowance("available"));
+    assert.equal(button.disabled, true, "Account refresh must not unlock a pending Share operation");
+    if (outcome === "creation-failure") {
+      pending.resolve(new Response(JSON.stringify({ detail: "Link creation failed" }), { status: 500 }));
+    } else {
+      pending.resolve({ url: "/s#original-link" });
+      await new Promise(setImmediate);
+      assert.equal(h.node("shareDialog").open, true);
+      assert.equal(h.node("shareUrl").value, "https://example.test/s#original-link");
+      assert.equal(button.disabled, true, "Inventory refresh is still part of this operation");
+      await click();
+      assert.equal(h.requests.filter((request) => request.method === "POST").length, 1);
+      if (outcome === "inventory-failure") inventory.reject(new Error("Inventory unavailable"));
+      else inventory.resolve({ shares: [], nextCursor: null });
+    }
+    await first;
+    assert.equal(button.disabled, false, `${outcome} must release Share for an intentional later action`);
+    h.node("shareDialog").close();
+    await Promise.resolve();
+    h.context.respond = async (path, options) => options.method === "POST"
+      ? { url: "/s#next-link" } : { shares: [], nextCursor: null };
+    await click();
+    assert.equal(button.disabled, false);
+    assert.equal(h.node("shareUrl").value, "https://example.test/s#next-link");
+    const posts = h.requests.filter((request) => request.method === "POST");
+    assert.equal(posts.length, 2, "A later deliberate Share can still create another link");
+    assert.notEqual(posts[0].options.headers.get("Idempotency-Key"), posts[1].options.headers.get("Idempotency-Key"));
+  }
   {
     const h = harness(), note = h.node("captureSampling");
     h.state.config.maxVideoSeconds = 60;

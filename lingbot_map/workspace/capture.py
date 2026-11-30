@@ -18,6 +18,8 @@ def extract_capture(
         raise ValueError("Invalid frame sampling limits")
     capture = cv2.VideoCapture(str(source))
     try:
+        # Decode the displayed orientation before resizing or model preprocessing.
+        capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
         fps = float(capture.get(cv2.CAP_PROP_FPS))
         count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         width, height = (

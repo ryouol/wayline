@@ -92,6 +92,7 @@ class VideoInspector:
         try:
             if not capture.isOpened():
                 raise UploadRejected("The file could not be decoded as video.")
+            capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
             fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
             frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)

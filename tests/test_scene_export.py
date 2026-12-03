@@ -134,6 +134,36 @@ def test_capture_uses_presentation_timestamps_for_variable_frame_rate(tmp_path):
     assert len(list((tmp_path / "frames").glob("*.jpg"))) == 10
 
 
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_capture_honors_display_rotation_without_changing_sampling(tmp_path, settings, angle):
+    fixtures = Path(__file__).parent / "fixtures"
+    reference = cv2.VideoCapture(str(fixtures / "orientation-0.mp4"))
+    try:
+        ok, frame = reference.read()
+        assert ok
+    finally:
+        reference.release()
+    expected = np.rot90(frame, angle // 90)
+    source = fixtures / f"orientation-{angle}.mp4"
+    metadata = VideoInspector().inspect(source)
+    assert (metadata["width"], metadata["height"]) == expected.shape[1::-1]
+    assert metadata["fps"] == 4
+    assert metadata["frames"] == 4
+    assert metadata["durationSeconds"] == metadata["samplingDurationSeconds"] == 1
+    assert ModalLingbotEngine(settings).estimate_units(metadata, {}) == 3
+    VideoInspector().validate_boundary_frames(source, metadata["frames"])
+    output = tmp_path / "frames"
+    timestamps = extract_capture(source, output, max_frames=4, sample_fps=15)
+    assert timestamps == [0, 0.25, 0.5, 0.75]
+    images = sorted(output.glob("*.jpg"))
+    assert len(images) == 4
+    for path in images:
+        actual = cv2.imread(str(path))
+        assert actual.shape == expected.shape
+        # Allow JPEG recompression while detecting wrong or missing rotation.
+        assert np.abs(actual.astype(float) - expected.astype(float)).mean() < 5
+
+
 def test_fractional_frame_rate_does_not_underreserve(settings, tmp_path):
     source = tmp_path / "fractional.avi"
     writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"MJPG"), 60000 / 1001, (64, 48))

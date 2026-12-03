@@ -10,6 +10,7 @@
     5126: { bytes: 4, getter: "getFloat32" },
   };
   const componentCount = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+  const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
   function parseGlb(buffer) {
     const view = new DataView(buffer);
@@ -81,6 +82,19 @@
         throw new Error("Artifact accessor exceeds its binary buffer.");
       }
       const result = new Float32Array(accessor.count * width);
+      const byteOffset = binary.byteOffset + base;
+      // Exported scenes use packed float positions and normalized byte colors.
+      // Copy into owned arrays: sample orientation may later mutate positions.
+      if (stride === elementBytes && accessor.componentType === 5126
+          && littleEndian && byteOffset % 4 === 0) {
+        result.set(new Float32Array(binary.buffer, byteOffset, result.length));
+        return { values: result, width, count: accessor.count };
+      }
+      if (stride === elementBytes && accessor.componentType === 5121 && accessor.normalized) {
+        const bytes = new Uint8Array(binary.buffer, byteOffset, result.length);
+        for (let index = 0; index < result.length; index += 1) result[index] = bytes[index] / 255;
+        return { values: result, width, count: accessor.count };
+      }
       const data = new DataView(binary.buffer, binary.byteOffset, binary.byteLength);
       for (let row = 0; row < accessor.count; row += 1) {
         for (let column = 0; column < width; column += 1) {
@@ -172,6 +186,11 @@
       this.destroyed = false;
       this.events = new AbortController();
       this.loadController = null;
+      this.contextLost = false;
+      // Recovery requires a fresh canvas. Do not silently repeat a private
+      // artifact download or retain another CPU copy of the scene buffers.
+      canvas.addEventListener("webglcontextlost", () => this.handleContextLoss(),
+        { signal: this.events.signal });
       this.initializeGraphics();
       if (interactive) this.bindControls();
       window.addEventListener("wayline-theme-change", (event) => {
@@ -314,8 +333,30 @@
       }, { signal });
     }
 
+    handleContextLoss() {
+      if (this.destroyed || this.contextLost) return;
+      this.contextLost = true;
+      this.loadSequence += 1;
+      this.loadController?.abort();
+      this.readiness = null;
+      this.count = 0;
+      this.drag = null;
+      this.status.textContent = "The 3D preview was interrupted. Reload this page to restore it.";
+      this.canvas.dispatchEvent(new CustomEvent("wayline-viewer-unavailable"));
+    }
+
+    requireGraphics() {
+      if (this.contextLost || this.gl.isContextLost()) {
+        this.handleContextLoss();
+        throw new Error("The 3D preview was interrupted. Reload this page to restore it.");
+      }
+    }
+
     async load(url, { headers = {}, prefetchedResponse = null } = {}) {
       if (this.destroyed) throw new Error("The viewer has been closed.");
+      this.requireGraphics();
+      const loadStarted = performance.now();
+      this.readiness = null;
       const sequence = ++this.loadSequence;
       if (this.loadController) this.loadController.abort();
       this.loadController = new AbortController();
@@ -327,7 +368,12 @@
         signal: this.loadController.signal,
       });
       if (!response.ok) throw new Error("The stored scene could not be loaded.");
-      const parsed = parseGlb(await response.arrayBuffer());
+      const bytes = await response.arrayBuffer();
+      const downloadFinished = performance.now();
+      if (this.destroyed) return;
+      this.requireGraphics();
+      if (sequence !== this.loadSequence) return;
+      const parsed = parseGlb(bytes);
       if (this.destroyed || sequence !== this.loadSequence) return;
       const raw = parsed.positions.values;
       if (parsed.synthetic && !parsed.trace) {
@@ -374,6 +420,7 @@
         colors.fill(0.78);
       }
       const gl = this.gl;
+      this.requireGraphics();
       gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.colorBuffer);
@@ -385,8 +432,23 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, this.pathBuffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(path), gl.STATIC_DRAW);
       }
-      this.status.textContent = `${this.count.toLocaleString()} points loaded.${this.interactive ? " Drag or use arrow keys to orbit." : ""}`;
+      this.status.textContent = `${this.count.toLocaleString()} points loaded.`;
       this.draw();
+      const drawSubmitted = performance.now();
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (this.destroyed || sequence !== this.loadSequence) return;
+        if (this.gl.isContextLost()) { this.handleContextLoss(); return; }
+        this.readiness = {
+          downloadSeconds: (downloadFinished - loadStarted) / 1000,
+          parseUploadDrawSeconds: (drawSubmitted - downloadFinished) / 1000,
+          browserReadySeconds: (performance.now() - loadStarted) / 1000,
+          browserReadyAt: new Date().toISOString(),
+          definition: "first draw plus two animation frames; not GPU presentation confirmation",
+        };
+        this.canvas.dispatchEvent(new CustomEvent("wayline-viewer-ready", {
+          detail: this.readiness,
+        }));
+      }));
     }
 
     normalizePoint(point) { return point.map((value, axis) => (value-this.center[axis])/this.extent*2); }
@@ -504,6 +566,7 @@
     draw() {
       if (this.destroyed) return;
       const gl = this.gl;
+      if (this.contextLost || gl.isContextLost()) { this.handleContextLoss(); return; }
       const ratio = Math.min(window.devicePixelRatio || 1, 2);
       const width = Math.max(1, Math.round(this.canvas.clientWidth * ratio));
       const height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));

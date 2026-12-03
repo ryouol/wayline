@@ -2310,9 +2310,9 @@ tqdm==4.67.1 \
     #   -r requirements/modal.in
     #   huggingface-hub
     #   viser
-trimesh==4.8.1 \
-    --hash=sha256:62d01ddff05370614a2ac385dd2b41d0a11749663675d37ce54247fa380ce07c \
-    --hash=sha256:b6dcce47a177cbe8083aa453c872a38703cd3e4b6384e84ff1525a6916d642d3
+trimesh==5.1.0 \
+    --hash=sha256:0fa85d1d131e321b683c00747c20090200b92071298b905ea588f609eb204c89 \
+    --hash=sha256:927aa8748af8b84cb969c8f53270d929e546f2beada77a2bc234b605fddf1454
     # via
     #   -r requirements/modal.in
     #   viser

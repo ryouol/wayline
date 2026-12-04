@@ -44,7 +44,7 @@ image = (
     .add_local_dir("third_party_licenses", "/opt/wayline/third_party_licenses", copy=True)
     .add_local_file("demo.py", "/opt/wayline/demo.py", copy=True)
     .add_local_file("modal_app.py", "/opt/wayline/modal_app.py", copy=True)
-    .env({"PYTHONPATH": "/opt/wayline"})
+    .env({"PYTHONPATH": "/opt/wayline", "ORT_DISABLE_TELEMETRY": "1"})
     .run_commands(
         "python -c 'import modal_app; import demo; "
         "from lingbot_map.models.gct_stream import GCTStream'"

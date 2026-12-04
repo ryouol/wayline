@@ -21,11 +21,11 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 from PIL import Image
 from tqdm import tqdm
 
 from lingbot_map.checkpoints import verified_checkpoint_path
+from lingbot_map.onnx_runtime import onnxruntime as ort
 
 
 # Default ONNX model path

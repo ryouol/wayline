@@ -47,7 +47,7 @@ def create_session(model_path: Path, model_sha256: Optional[str] = None):
         ImportError: If onnxruntime is not installed.
     """
     try:
-        import onnxruntime
+        from lingbot_map.onnx_runtime import onnxruntime
     except ImportError:
         raise ImportError(
             "onnxruntime is required for sky segmentation. "

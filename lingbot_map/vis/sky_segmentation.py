@@ -20,7 +20,7 @@ from tqdm.auto import tqdm
 from lingbot_map.checkpoints import verified_checkpoint_path
 
 try:
-    import onnxruntime
+    from lingbot_map.onnx_runtime import onnxruntime
 except ImportError:
     onnxruntime = None
     print("onnxruntime not found. Sky segmentation may not work.")

@@ -12,6 +12,8 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -28,8 +30,7 @@ from fastapi import (
     Path as ApiPath,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -48,12 +49,14 @@ from .database import (
     RateLimitExceeded,
     token_digest,
 )
+from .delivery import BudgetedFileResponse
 from .engines import EngineUnavailable
 from .identity import IdentityStore
 from .pages import SUPPORT_PAGES, app_page, support_page
 from .request_limits import RequestBodyLimitMiddleware
 from .runtime_lock import workspace_lock
 from .service import InvalidEngineParameters, UploadRejected, WorkspaceService
+from .static_files import VersionedStaticFiles
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -123,11 +126,18 @@ class ReconstructionAllowanceResponse(BaseModel):
     remaining: int
 
 
+class RetentionResponse(BaseModel):
+    terminalJobSeconds: int
+    unattachedUploadSeconds: int
+    workspaceExpiresAt: float | None
+
+
 class MeResponse(BaseModel):
     user: UserResponse
     csrfToken: str | None
     quota: QuotaResponse
     reconstructionAllowance: ReconstructionAllowanceResponse | None
+    retention: RetentionResponse
 
 
 class EngineResponse(BaseModel):
@@ -193,6 +203,7 @@ class JobResponse(BaseModel):
     updatedAt: float
     startedAt: float | None
     finishedAt: float | None
+    expiresAt: float | None
 
 
 class JobDetailResponse(JobResponse):
@@ -202,6 +213,7 @@ class JobDetailResponse(JobResponse):
 class JobsResponse(BaseModel):
     jobs: list[JobResponse]
     nextCursor: str | None
+    missingIds: list[str]
 
 
 class AssetsResponse(BaseModel):
@@ -330,9 +342,23 @@ def _artifact(value: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _job(value: dict[str, Any], *, include_artifacts: bool = False) -> dict[str, Any]:
+def _job(
+    value: dict[str, Any],
+    *,
+    retention_seconds: int,
+    workspace_expires_at: float | None,
+    include_artifacts: bool = False,
+) -> dict[str, Any]:
     source_name = Path(value.get("source_original_name") or "").stem
     display_name = " ".join(source_name.replace("_", " ").split()) or "Captured space"
+    expires_at = workspace_expires_at
+    if value["state"] in {"ready", "failed", "cancelled"}:
+        # Match retention's COALESCE(finished_at, updated_at), including epoch zero.
+        finished = value["finished_at"]
+        terminal_expiry = (
+            finished if finished is not None else value["updated_at"]
+        ) + retention_seconds
+        expires_at = terminal_expiry if expires_at is None else min(expires_at, terminal_expiry)
     result = {
         "id": value["id"],
         "displayName": (
@@ -358,6 +384,7 @@ def _job(value: dict[str, Any], *, include_artifacts: bool = False) -> dict[str,
         "updatedAt": value["updated_at"],
         "startedAt": value["started_at"],
         "finishedAt": value["finished_at"],
+        "expiresAt": expires_at,
     }
     if include_artifacts:
         result["artifacts"] = [_artifact(item) for item in value.get("artifacts", [])]
@@ -642,6 +669,11 @@ def create_app(
             "reconstructionAllowance": workspace.database.reconstruction_allowance(
                 current.tenant_id
             ),
+            "retention": {
+                "terminalJobSeconds": runtime.terminal_job_retention_seconds,
+                "unattachedUploadSeconds": runtime.unattached_asset_retention_seconds,
+                "workspaceExpiresAt": identities.workspace_expires_at(current.user_id),
+            },
         }
 
     @application.delete("/api/session", status_code=204)
@@ -746,6 +778,18 @@ def create_app(
             upload_lock.release()
         return _asset(result)
 
+    @application.get("/api/submissions/upload", response_model=AssetResponse)
+    def upload_submission(current: CurrentPrincipal, idempotency_key: IdempotencyKey = None):
+        if idempotency_key is None:
+            raise HTTPException(422, "Idempotency-Key is required.")
+        try:
+            value = workspace.database.upload_submission_asset(current.tenant_id, idempotency_key)
+        except KeyError as error:
+            raise HTTPException(
+                404, "No accepted video upload could be confirmed for this submission."
+            ) from error
+        return _asset(value)
+
     @application.get("/api/assets", response_model=AssetsResponse)
     def list_assets(
         current: CurrentPrincipal,
@@ -777,7 +821,11 @@ def create_app(
 
     @application.post("/api/jobs/sample", status_code=202, response_model=JobResponse)
     def sample_job(current: CurrentPrincipal, idempotency_key: IdempotencyKey = None):
-        return _job(workspace.submit_sample(current.tenant_id, idempotency_key=idempotency_key))
+        return _job(
+            workspace.submit_sample(current.tenant_id, idempotency_key=idempotency_key),
+            retention_seconds=runtime.terminal_job_retention_seconds,
+            workspace_expires_at=identities.workspace_expires_at(current.user_id),
+        )
 
     @application.post("/api/jobs/research", status_code=202, response_model=JobResponse)
     def research_job(
@@ -796,29 +844,89 @@ def create_app(
             )
         except InvalidEngineParameters as error:
             raise HTTPException(422, str(error)) from error
-        return _job(result)
+        return _job(
+            result,
+            retention_seconds=runtime.terminal_job_retention_seconds,
+            workspace_expires_at=identities.workspace_expires_at(current.user_id),
+        )
+
+    @application.get("/api/submissions/research", response_model=JobResponse)
+    def research_submission(current: CurrentPrincipal, idempotency_key: IdempotencyKey = None):
+        if idempotency_key is None:
+            raise HTTPException(422, "Idempotency-Key is required.")
+        try:
+            value = workspace.database.research_submission_job(current.tenant_id, idempotency_key)
+        except KeyError as error:
+            # An absent receipt does not establish that a request was rejected.
+            raise HTTPException(
+                404, "No accepted scene could be confirmed for this submission."
+            ) from error
+        return _job(
+            value,
+            retention_seconds=runtime.terminal_job_retention_seconds,
+            workspace_expires_at=identities.workspace_expires_at(current.user_id),
+        )
 
     @application.get("/api/jobs", response_model=JobsResponse)
     def list_jobs(
         current: CurrentPrincipal,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         cursor: Annotated[str | None, Query(max_length=512)] = None,
+        known_ids: Annotated[
+            list[Annotated[str, Field(pattern=r"^job_[0-9a-f]{32}$")]] | None,
+            Query(alias="knownId", max_length=100),
+        ] = None,
     ):
         try:
+            missing_ids = workspace.database.missing_job_ids(current.tenant_id, known_ids or [])
             jobs, next_cursor = workspace.database.page_jobs(
                 current.tenant_id, limit=limit, cursor=cursor
             )
         except ValueError as error:
             raise HTTPException(422, str(error)) from error
-        return {"jobs": [_job(item) for item in jobs], "nextCursor": next_cursor}
+        workspace_expiry = identities.workspace_expires_at(current.user_id)
+        return {
+            "jobs": [
+                _job(
+                    item,
+                    retention_seconds=runtime.terminal_job_retention_seconds,
+                    workspace_expires_at=workspace_expiry,
+                )
+                for item in jobs
+            ],
+            "nextCursor": next_cursor,
+            "missingIds": missing_ids,
+        }
 
     @application.get("/api/jobs/{job_id}", response_model=JobDetailResponse)
-    def get_job(job_id: JobId, current: CurrentPrincipal):
+    def get_job(
+        job_id: JobId,
+        current: CurrentPrincipal,
+        if_none_match: Annotated[str | None, Header(max_length=4096)] = None,
+    ):
         try:
             value = workspace.database.get_job(current.tenant_id, job_id)
         except KeyError as error:
             raise HTTPException(404, "Job not found.") from error
-        return _job(value, include_artifacts=True)
+        detail = JobDetailResponse.model_validate(
+            _job(
+                value,
+                retention_seconds=runtime.terminal_job_retention_seconds,
+                workspace_expires_at=identities.workspace_expires_at(current.user_id),
+                include_artifacts=True,
+            )
+        )
+        response = JSONResponse(detail.model_dump(mode="json"))
+        # Validate the entire current representation: artifact cleanup need not
+        # change the job's updated_at. Authentication always precedes validation.
+        etag = f'"{sha256(response.body).hexdigest()}"'
+        response.headers["ETag"] = etag
+        if if_none_match and (
+            if_none_match.strip() == "*"
+            or any(tag.strip().removeprefix("W/") == etag for tag in if_none_match.split(","))
+        ):
+            return Response(status_code=304, headers={"ETag": etag})
+        return response
 
     @application.post("/api/jobs/{job_id}/cancel", status_code=202, response_model=CancelResponse)
     def cancel_job(
@@ -861,11 +969,11 @@ def create_app(
             file_stat = path.stat()
         except FileNotFoundError as error:
             raise HTTPException(404, "Artifact not found.") from error
-        workspace.database.reserve_delivery_bytes(
-            file_stat.st_size, limit=runtime.scene_delivery_budget_bytes
-        )
-        return FileResponse(
+        return BudgetedFileResponse(
             path,
+            reserve_bytes=partial(
+                workspace.database.reserve_delivery_bytes, limit=runtime.scene_delivery_budget_bytes
+            ),
             media_type=artifact["media_type"],
             filename=artifact["filename"],
             content_disposition_type="attachment" if attachment else "inline",
@@ -1061,7 +1169,7 @@ def create_app(
             media_type="application/xml",
         )
 
-    application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    application.mount("/static", VersionedStaticFiles(directory=STATIC_DIR), name="static")
     return application
 
 
@@ -1078,6 +1186,13 @@ def main() -> None:
         print("Development workspace token (shown once):")
         print(settings.bootstrap_token)
     import uvicorn
+
+    # Only application events: do not enable HTTP client or request URL logging.
+    workspace_logger = logging.getLogger("lingbot_map.workspace")
+    workspace_logger.setLevel(logging.INFO)
+    if not workspace_logger.handlers:
+        workspace_logger.addHandler(logging.StreamHandler())
+    workspace_logger.propagate = False
 
     # OAuth callbacks can contain authorization codes. Avoid default request logs.
     with workspace_lock(settings.data_dir):

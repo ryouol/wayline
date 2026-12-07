@@ -43,6 +43,7 @@ from .storage import LocalObjectStore, ObjectStore, ObjectTooLarge, StoredObject
 
 logger = logging.getLogger(__name__)
 
+MAX_FILENAME_LENGTH = 120
 ALLOWED_VIDEO_TYPES = {
     "video/mp4": {".mp4", ".m4v", ".mov"},
     "video/quicktime": {".mov"},
@@ -61,9 +62,9 @@ class InvalidEngineParameters(ValueError):
     pass
 
 
-def safe_filename(value: str | None) -> str:
+def safe_filename(value: str | None, *, max_length: int | None = MAX_FILENAME_LENGTH) -> str:
     name = Path(value or "upload.mp4").name.strip()
-    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:120].strip(". ")
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)[:max_length].strip(". ")
     return name or "upload.mp4"
 
 
@@ -91,6 +92,7 @@ class VideoInspector:
         try:
             if not capture.isOpened():
                 raise UploadRejected("The file could not be decoded as video.")
+            capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
             fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
             frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
@@ -107,6 +109,26 @@ class VideoInspector:
             "width": width,
             "height": height,
         }
+
+    def validate_boundary_frames(self, path: Path, frames: int) -> None:
+        """Check the mandatory first/last samples after upload limits have passed."""
+        import cv2
+
+        message = (
+            "The beginning or end of this video could not be decoded. "
+            "Try exporting the video again."
+        )
+        capture = cv2.VideoCapture(str(path))
+        try:
+            for index in (0, frames - 1):
+                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                ok, frame = capture.read()
+                if not ok or frame is None:
+                    raise UploadRejected(message)
+        except cv2.error as error:
+            raise UploadRejected(message) from error
+        finally:
+            capture.release()
 
 
 class WorkspaceService:
@@ -401,11 +423,19 @@ class WorkspaceService:
         stream: BinaryIO,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        original_name = safe_filename(filename)
-        suffix = Path(original_name).suffix.lower()
+        full_name = safe_filename(filename, max_length=None)
+        extension = Path(full_name).suffix
+        suffix = extension.lower()
         declared = (media_type or "").lower().split(";", 1)[0]
-        if declared not in ALLOWED_VIDEO_TYPES or suffix not in ALLOWED_VIDEO_TYPES[declared]:
+        allowed_suffixes = ALLOWED_VIDEO_TYPES.get(declared, set())
+        if suffix not in allowed_suffixes:
             raise UploadRejected("Use an MP4, MOV, AVI, or MKV video file.", status_code=415)
+        clipped_name = safe_filename(filename)
+        clipped_suffix = Path(clipped_name).suffix.lower()
+        original_name = clipped_name
+        if clipped_suffix != suffix:
+            stem = full_name.removesuffix(extension)
+            original_name = stem[: MAX_FILENAME_LENGTH - len(extension)] + extension
         self.database.consume_rate(
             tenant_id,
             "upload",
@@ -449,6 +479,8 @@ class WorkspaceService:
                     "The declared media type does not match the file contents.", status_code=415
                 )
             metadata = self.inspector.inspect(path)
+            if metadata["frames"] < 2:
+                raise UploadRejected("Choose a video with at least two frames for reconstruction.")
             if (
                 metadata.get("samplingDurationSeconds", metadata["durationSeconds"])
                 > self.settings.max_video_seconds
@@ -467,10 +499,12 @@ class WorkspaceService:
                     f"Video dimensions exceed {self.settings.max_video_dimension}px.",
                     status_code=413,
                 )
+            self.inspector.validate_boundary_frames(path, metadata["frames"])
             metadata["container"] = detected
             scope = "POST:/api/assets"
             payload = {
-                "filename": original_name,
+                # An older receipt may have hashed a different, but valid, clipped extension.
+                "filename": clipped_name if clipped_suffix in allowed_suffixes else original_name,
                 "mediaType": detected,
                 "sha256": stored.sha256,
                 "sizeBytes": stored.size_bytes,
@@ -676,6 +710,7 @@ class WorkspaceService:
 
     def _process_job(self, job: dict[str, Any]) -> None:
         tenant_id, job_id = job["tenant_id"], job["id"]
+        processing_started = time.monotonic()
         attempt_token = job["attempt_token"]
         worker_id = job["worker_id"]
         engine = self.engines[job["engine_id"]]
@@ -723,6 +758,7 @@ class WorkspaceService:
             )
             if cancelled():
                 raise JobCancelled("job cancelled before artifacts were committed")
+            storage_started = time.monotonic()
             progress("storing", 0.92)
             for artifact in result.artifacts:
                 suffix = Path(artifact.filename).suffix.lower()
@@ -794,6 +830,21 @@ class WorkspaceService:
                 worker_id=worker_id,
                 used_units=result.used_units,
             )
+            if completed:
+                logger.info(
+                    "reconstruction_completed %s",
+                    json.dumps(
+                        {
+                            "jobId": job_id,
+                            "attemptId": attempt_token,
+                            "queueWaitSeconds": max(0, job["started_at"] - job["created_at"]),
+                            "serverProcessingSeconds": time.monotonic() - processing_started,
+                            "artifactStorageSeconds": time.monotonic() - storage_started,
+                            "stages": result.report,
+                            "viewerReadinessMeasured": False,
+                        }
+                    ),
+                )
             if not completed:
                 self._discard_attempt_artifacts(tenant_id, job_id, attempt_token, stored_objects)
         except JobCancelled as error:

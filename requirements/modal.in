@@ -1,5 +1,5 @@
 # Modal client and remote research runtime pins. Torch uses the CUDA index in modal_app.py.
-modal==1.5.5
+modal==1.7.0
 Pillow==12.3.0
 einops==0.8.1
 huggingface-hub==1.30.0

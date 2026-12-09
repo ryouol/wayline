@@ -9,7 +9,7 @@ license-files = ["LICENSE.txt", "SAMPLE_LICENSE.md", "THIRD_PARTY_NOTICES.md", "
 dependencies = [
     "fastapi==0.141.1",
     "google-auth==2.40.3",
-    "modal==1.5.5",
+    "modal==1.7.0",
     "opencv-python-headless==4.11.0.86",
     "python-multipart==0.0.32",
     "requests==2.33.0",
@@ -36,7 +36,7 @@ vis = [
 demo = ["lingbot-map[research,vis]"]
 dev = [
     "httpx2==2.12.0",
-    "modal==1.5.5",
+    "modal==1.7.0",
     "mypy==1.19.1",
     "pytest==9.0.3",
     "ruff==0.14.13",

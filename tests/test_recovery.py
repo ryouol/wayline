@@ -149,6 +149,82 @@ def test_daily_admission_survives_restart_and_reservations_precede_upload(setup)
     assert not list(setup.staging.glob("wayline-recovery-*"))
 
 
+@pytest.mark.parametrize(
+    ("error_kind", "message", "missing"),
+    [
+        ("InvalidError", "No such file or directory.", True),
+        ("NotFoundError", "missing", True),
+        ("FileNotFoundError", "missing", True),
+        ("InvalidError", "Permission denied.", False),
+        ("InvalidError", "Invalid path: No such file or directory.", False),
+        ("PermissionError", "denied", False),
+        ("OSError", "connection lost", False),
+    ],
+)
+def test_modal_cleanup_only_accepts_confirmed_absence(monkeypatch, error_kind, message, missing):
+    import builtins
+
+    import modal
+
+    error_type = getattr(builtins, error_kind, None) or getattr(modal.exception, error_kind)
+    error = error_type(message)
+    calls = []
+
+    def remove_file(prefix, *, recursive):
+        calls.append((prefix, recursive))
+        raise error
+
+    monkeypatch.setattr(modal.Volume, "from_id", lambda _: SimpleNamespace(remove_file=remove_file))
+    volume = recovery.ModalRecoveryVolume("vo-test")
+    prefix = "/scheduled/1800000000-" + "a" * 32
+    if missing:
+        volume.remove(prefix)
+    else:
+        with pytest.raises(error_type) as caught:
+            volume.remove(prefix)
+        assert caught.value is error
+    assert calls == [(prefix, True)]
+
+
+def test_missing_partial_backup_cleanup_preserves_retention_and_charges(setup, monkeypatch):
+    import modal
+
+    assert setup.run()
+    good = dict(setup.volume.files)
+    upload = setup.volume.upload
+
+    def failed_upload(source, remote):
+        raise OSError("upload failed before creating a remote prefix")
+
+    monkeypatch.setattr(setup.volume, "upload", failed_upload)
+    assert not setup.run(NOW + recovery.DAY)
+    before = recovery.load_state(setup.data_dir)
+    failed = before["attempts"][-1]
+    assert failed["error"] == "remote_upload_failed"
+    charged = recovery._reserved_bytes(before, NOW + 2 * recovery.DAY)
+    monkeypatch.setattr(setup.volume, "upload", upload)
+    remove = setup.volume.remove
+
+    def remove_file(prefix, *, recursive):
+        assert recursive
+        if not any(key.startswith(prefix + "/") for key in setup.volume.files):
+            raise modal.exception.InvalidError("No such file or directory.")
+        remove(prefix)
+
+    monkeypatch.setattr(modal.Volume, "from_id", lambda _: SimpleNamespace(remove_file=remove_file))
+    monkeypatch.setattr(setup.volume, "remove", recovery.ModalRecoveryVolume("vo-test").remove)
+    assert not setup.run(NOW + 2 * recovery.DAY, upload_budget_bytes=charged)
+    state = recovery.load_state(setup.data_dir)
+    assert state["attempts"][1]["status"] == "pruned"
+    assert state["attempts"][1]["reservations"] == failed["reservations"]
+    assert recovery._reserved_bytes(state, NOW + 2 * recovery.DAY) == charged
+    assert state["attempts"][-1]["error"] == "upload_allowance_exhausted"
+    assert setup.volume.files == good
+    assert setup.run(NOW + 3 * recovery.DAY)
+    assert all(setup.volume.files[key] == value for key, value in good.items())
+    assert len(setup.volume.uploads) == 4
+
+
 def test_uncertain_upload_remains_charged_and_cleanup_runs_at_exhausted_allowance(setup, caplog):
     setup.volume.fail_after_upload = True
     assert not setup.run()

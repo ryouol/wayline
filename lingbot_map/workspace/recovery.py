@@ -183,8 +183,14 @@ class ModalRecoveryVolume:
     def remove(self, prefix: str) -> None:
         import modal
 
-        with contextlib.suppress(FileNotFoundError, modal.exception.NotFoundError):
+        try:
             self.volume.remove_file(prefix, recursive=True)
+        except (FileNotFoundError, modal.exception.NotFoundError):
+            pass
+        except modal.exception.InvalidError as error:
+            # Modal also reports an already-absent path as InvalidError.
+            if str(error) != "No such file or directory.":
+                raise
 
 
 def _reserved_bytes(state, now):

@@ -1837,5 +1837,6 @@ window.addEventListener("pagehide", () => { releaseCapturePreview(); cancelCaptu
 window.addEventListener("pageshow", (event) => {
   if (event.persisted && byId("video").files[0] && !state.uploading) validateSelectedCapture();
 });
+byId("startupLoading")?.setAttribute("hidden", "");
 loadPublicConfig();
 initialize();

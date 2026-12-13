@@ -52,6 +52,7 @@
   document.getElementById("sharedZoomIn").addEventListener("click", () => viewer?.zoom(0.8), { signal: controller.signal });
   document.getElementById("sharedZoomOut").addEventListener("click", () => viewer?.zoom(1.25), { signal: controller.signal });
   document.getElementById("sharedReset").addEventListener("click", () => timeline.wholeSpace(), { signal: controller.signal });
+  document.getElementById("shareStartupLoading")?.setAttribute("hidden", "");
   try {
     // Fragments stay in the browser. The capability never enters a request URL.
     const token = location.hash.slice(1);

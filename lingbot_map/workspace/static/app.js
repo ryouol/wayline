@@ -1621,6 +1621,9 @@ byId("shareButton").addEventListener("click", async () => {
       idempotent: true,
     });
     byId("shareUrl").value = new URL(result.url, window.location.origin).href;
+    const expiryNotice = byId("shareExpiryNotice");
+    if (expiryNotice) expiryNotice.textContent = Number.isFinite(result.expiresAt)
+      ? `Link expires ${formatDate(result.expiresAt)}.` : "This link lasts up to 24 hours.";
     openDialog(byId("shareDialog"));
     await loadShares();
   } catch (error) { toast(error.message); }

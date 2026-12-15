@@ -10,7 +10,7 @@ dependencies = [
     "fastapi==0.141.1",
     "google-auth==2.40.3",
     "modal==1.7.0",
-    "opencv-python-headless==4.11.0.86",
+    "opencv-python-headless==5.1.0.95",
     "python-multipart==0.0.32",
     "requests==2.33.0",
     "uvicorn==0.52.4",

@@ -375,6 +375,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   byId("captureMessage").textContent = "";
   byId("video").removeAttribute("aria-invalid");
   byId("shareUrl").value = "";
+  byId("shareSceneName")?.replaceChildren();
   document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
   renderRequestStatus();
   byId("emptyJobs").hidden = false;
@@ -1614,6 +1615,7 @@ byId("deleteButton").addEventListener("click", () => deleteJob(state.selectedId)
 byId("shareButton").addEventListener("click", async () => {
   const button = byId("shareButton"), artifactId = button.dataset.artifactId;
   if (!artifactId || button.disabled) return;
+  const sceneName = byId("detailTitle").textContent;
   button.disabled = true;
   try {
     const result = await api(`/api/artifacts/${encodeURIComponent(artifactId)}/shares`, {
@@ -1621,6 +1623,8 @@ byId("shareButton").addEventListener("click", async () => {
       idempotent: true,
     });
     byId("shareUrl").value = new URL(result.url, window.location.origin).href;
+    const sceneNotice = byId("shareSceneName");
+    if (sceneNotice) sceneNotice.textContent = sceneName;
     const expiryNotice = byId("shareExpiryNotice");
     if (expiryNotice) expiryNotice.textContent = Number.isFinite(result.expiresAt)
       ? `Link expires ${formatDate(result.expiresAt)}.` : "This link lasts up to 24 hours.";

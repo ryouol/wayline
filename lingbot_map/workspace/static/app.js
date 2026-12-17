@@ -355,10 +355,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.engine = null;
   state.principal = "";
   state.principalMarker = "";
-  if (state.toastTimer) clearTimeout(state.toastTimer);
-  state.toastTimer = null;
-  byId("toast").hidden = true;
-  byId("toast").textContent = "";
+  clearToast();
   byId("jobList").replaceChildren();
   byId("managementJobList").replaceChildren();
   byId("emptyManagedJobs").hidden = false;
@@ -470,6 +467,13 @@ function renderAccountActions() {
     ? "Sign in with Google" : "Returning Google sign-in";
   byId("researchForm").hidden = state.accountType === "trial";
   renderReconstructionStatus();
+}
+
+function clearToast() {
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = null;
+  byId("toast").hidden = true;
+  byId("toast").textContent = "";
 }
 
 function toast(message) {
@@ -1622,6 +1626,7 @@ byId("shareButton").addEventListener("click", async () => {
       method: "POST", json: { ttlSeconds: 86400 },
       idempotent: true,
     });
+    if (byId("toast").parentNode === byId("shareDialog")) clearToast();
     byId("shareUrl").value = new URL(result.url, window.location.origin).href;
     const sceneNotice = byId("shareSceneName");
     if (sceneNotice) sceneNotice.textContent = sceneName;
@@ -1634,10 +1639,13 @@ byId("shareButton").addEventListener("click", async () => {
   finally { button.disabled = false; }
 });
 byId("copyShare").addEventListener("click", async () => {
+  const url = byId("shareUrl").value, epoch = state.epoch;
+  const isCurrent = () => epoch === state.epoch && byId("shareDialog").open && byId("shareUrl").value === url;
   try {
-    await navigator.clipboard.writeText(byId("shareUrl").value);
-    toast("Share URL copied.");
+    await navigator.clipboard.writeText(url);
+    if (isCurrent()) toast("Share URL copied.");
   } catch (_) {
+    if (!isCurrent()) return;
     byId("shareUrl").focus();
     byId("shareUrl").select();
     toast("Clipboard unavailable. Copy the selected link manually.");

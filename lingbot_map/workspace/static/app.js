@@ -5,7 +5,7 @@ const state = {
   csrf: "", jobs: [], assets: [], shares: [], selectedId: null, engine: null, viewer: null,
   viewerArtifact: null, viewerAttempt: null, pollTimer: null, pollRefresh: null, toastTimer: null, epoch: 0, controllers: new Set(),
   foregroundRequests: new Set(), principal: "", principalMarker: "", jobCursor: null, assetCursor: null, shareCursor: null,
-  selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(),
+  selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(),
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -351,6 +351,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.selectedJobs.clear();
   state.selectedAssets.clear();
   state.selectedShares.clear();
+  state.revokedShares.clear();
   state.selectedId = null;
   state.engine = null;
   state.principal = "";
@@ -695,7 +696,7 @@ function renderShares() {
   byId("emptyShares").hidden = state.shares.length > 0;
   const now = Date.now() / 1000;
   state.shares.forEach((share) => {
-    const inactive = Boolean(share.revokedAt) || share.expiresAt <= now;
+    const inactive = state.revokedShares.has(share.id) || Boolean(share.revokedAt) || share.expiresAt <= now;
     list.append(inventoryRow({
       id: share.id,
       name: share.filename,
@@ -739,7 +740,7 @@ async function loadShares({ append = false } = {}) {
   const result = await api(`/api/shares?${query}`);
   state.shares = append ? mergeInventoryRows(state.shares, result.shares) : result.shares;
   const now = Date.now() / 1000;
-  const activeIds = new Set(state.shares.filter((share) => !share.revokedAt && share.expiresAt > now).map((share) => share.id));
+  const activeIds = new Set(state.shares.filter((share) => !state.revokedShares.has(share.id) && !share.revokedAt && share.expiresAt > now).map((share) => share.id));
   state.selectedShares.forEach((id) => {
     if (!activeIds.has(id)) state.selectedShares.delete(id);
   });
@@ -769,13 +770,26 @@ async function deleteAsset(asset) {
 }
 
 async function revokeShare(share) {
+  const epoch = state.epoch;
   if (!await confirmAction("Revoke this link?", `The link to “${share.filename}” will stop working immediately.`, "Revoke link")) return;
   try {
     await api(`/api/shares/${encodeURIComponent(share.id)}`, { method: "DELETE", idempotent: true });
+    if (epoch !== state.epoch) return;
+    state.revokedShares.add(share.id);
     state.selectedShares.delete(share.id);
-    await loadShares();
-    toast("Share revoked.");
-  } catch (error) { toast(error.message); }
+    renderShares();
+    updateSelectionSummary();
+    let refreshed = true;
+    try { await loadShares(); }
+    catch (error) {
+      if (epoch !== state.epoch || error?.name === "AbortError") return;
+      refreshed = false;
+    }
+    if (epoch === state.epoch) toast(refreshed ? "Share revoked."
+      : "Share revoked, but the list couldn't refresh. Use Refresh to update it.");
+  } catch (error) {
+    if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  }
 }
 
 function stopPolling() {

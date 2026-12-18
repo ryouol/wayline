@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync(require.resolve("../lingbot_map/workspace/static/app.js"), "utf8");
 const state = {
   assets: [], shares: [], assetCursor: null, shareCursor: null,
-  selectedAssets: new Set(), selectedShares: new Set(),
+  selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(),
 };
 let response;
 const context = vm.createContext({
@@ -45,5 +45,10 @@ vm.runInContext(source.slice(source.indexOf("function mergeInventoryRows("), sou
   await context.loadShares({ append: true });
   assert.equal(state.selectedShares.size, 0);
   assert.equal(state.shares.length, 3);
+  state.revokedShares.add("confirmed");
+  state.selectedShares = new Set(["confirmed", "other"]);
+  response = { shares: [{ id: "confirmed", expiresAt: future }, { id: "other", expiresAt: future }], nextCursor: null };
+  await context.loadShares();
+  assert.deepEqual([...state.selectedShares], ["other"], "A stale list cannot restore selection of a confirmed revoked link");
   console.log("Inventory refresh and pagination selection behavior passed");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -173,6 +173,79 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const outcome of ["success", "refresh-failure", "stale-list", "delete-rejected", "reset-delete", "reset-refresh"]) {
+    const h = harness(), mutation = deferred(), inventory = deferred();
+    const shares = ["first", "other"].map((id) => ({ id, filename: `${id}.glb`, expiresAt: 1e10, revokedAt: null }));
+    h.state.shares = shares;
+    shares.forEach((share) => h.state.selectedShares.add(share.id));
+    h.context.renderShares();
+    h.context.respond = (path, options) => options.method === "DELETE" ? mutation.promise : inventory.promise;
+    const pending = h.context.revokeShare(shares[0]);
+    h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assert.equal(h.state.revokedShares.size, 0, "A pending DELETE is not a confirmed revocation");
+    assert.equal(h.requests.filter((request) => request.method === "DELETE").length, 1);
+    if (outcome === "reset-delete") h.context.showLogin();
+    mutation.resolve(outcome === "delete-rejected"
+      ? new Response(JSON.stringify({ detail: "Revocation denied" }), { status: 403 })
+      : { state: "revoked", id: "first" });
+    await new Promise(setImmediate);
+    if (["delete-rejected", "reset-delete"].includes(outcome)) {
+      await pending;
+      assert.equal(h.state.revokedShares.size, 0);
+      if (outcome === "delete-rejected") {
+        assert.equal(h.node("shareList").children[0].children[2].disabled, false);
+        assert.equal(h.state.selectedShares.size, 2);
+        assert.equal(h.node("toast").textContent, "Revocation denied");
+      } else assert.equal(h.node("toast").textContent, "");
+      continue;
+    }
+    assert.equal(h.state.revokedShares.has("first"), true);
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true,
+      "The acknowledged row becomes inactive before its refresh completes");
+    assert.equal(h.node("shareList").children[0].children[0].children[0].disabled, true);
+    assert.equal(h.state.selectedShares.has("first"), false);
+    assert.equal(h.state.selectedShares.has("other"), true);
+    if (outcome === "reset-refresh") h.context.showLogin();
+    if (outcome === "refresh-failure") inventory.reject(new Error("List unavailable"));
+    else inventory.resolve({ shares: shares.map((share) => ({ ...share,
+      revokedAt: outcome === "success" && share.id === "first" ? 1 : null })), nextCursor: null });
+    await pending;
+    if (outcome === "reset-refresh") {
+      assert.equal(h.state.revokedShares.size, 0);
+      assert.equal(h.state.shares.length, 0);
+      assert.equal(h.node("toast").textContent, "");
+      continue;
+    }
+    assert.match(h.node("toast").textContent, outcome === "refresh-failure" ? /Share revoked.*couldn't refresh.*Refresh/ : /^Share revoked\.$/);
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true);
+    assert.equal(h.node("shareList").children[1].children[2].disabled, false);
+    h.context.respond = async () => ({ shares, nextCursor: null });
+    await h.context.loadShares({ append: true });
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true,
+      "A stale paginated row cannot undo an acknowledged revocation");
+    h.context.secureReset();
+    assert.equal(h.state.revokedShares.size, 0, "Revocation knowledge is scoped to the current session");
+  }
+
+  {
+    const h = harness(), oldList = deferred();
+    const share = { id: "first", filename: "first.glb", expiresAt: 1e10, revokedAt: null };
+    h.state.shares = [share];
+    let reads = 0;
+    h.context.respond = async (path, options) => options.method === "DELETE"
+      ? { state: "revoked", id: share.id } : ++reads === 1 ? oldList.promise
+        : { shares: [{ ...share, revokedAt: 1 }], nextCursor: null };
+    const stale = h.context.loadShares();
+    const revoke = h.context.revokeShare(share);
+    h.node("confirmAccept").events.get("click")();
+    await revoke;
+    oldList.resolve({ shares: [share], nextCursor: null });
+    await stale;
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true,
+      "A list requested before revocation cannot re-enable the link when it finishes later");
+  }
+
   for (const outcome of ["success", "creation-failure", "inventory-failure"]) {
     const h = harness(), pending = deferred(), inventory = deferred();
     const button = h.node("shareButton"), click = button.events.get("click");

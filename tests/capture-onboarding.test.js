@@ -173,6 +173,110 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const outcome of ["success", "partial", "rejected", "refresh-failure"]) {
+    const h = harness(), mutation = deferred(), refresh = deferred();
+    const button = h.node("bulkDeleteButton"), click = button.events.get("click");
+    h.state.selectedJobs.add("job-first");
+    h.state.selectedAssets.add("asset-first");
+    h.state.selectedShares.add("share-first");
+    h.context.respond = async (path, options) => {
+      if (options.method === "POST") return mutation.promise;
+      await refresh.promise;
+      return { jobs: [], assets: [], shares: [{ id: "share-other", expiresAt: 1e10 }], nextCursor: null };
+    };
+    const pending = click();
+    assert.match(h.node("confirmMessage").textContent, /3 selected items/);
+    h.state.selectedShares.add("share-other");
+    h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assert.deepEqual(JSON.parse(h.requests[0].options.body), {
+      jobIds: ["job-first"], assetIds: ["asset-first"], shareIds: ["share-first"],
+    }, "Cleanup uses the selection that was presented for confirmation");
+    h.context.updateSelectionSummary();
+    assert.equal(button.disabled, true, "Selection updates cannot unlock a pending cleanup");
+    assert.equal(button.textContent, "Removing…");
+    await click();
+    assert.equal(h.node("confirmDialog").open, false);
+    assert.equal(h.requests.filter((r) => r.method === "POST").length, 1);
+    if (outcome === "rejected") {
+      mutation.resolve(new Response(JSON.stringify({ detail: "Cleanup denied" }), { status: 403 }));
+      await pending;
+      assert.equal(h.node("toast").textContent, "Cleanup denied");
+      assert.equal(h.state.selectedJobs.has("job-first"), true);
+    } else {
+      mutation.resolve({ accepted: { jobIds: outcome === "partial" ? [] : ["job-first"], assetIds: ["asset-first"], shareIds: ["share-first"] },
+        errors: outcome === "partial" ? { "job-first": "Unavailable" } : {} });
+      await new Promise(setImmediate);
+      h.context.updateSelectionSummary();
+      assert.equal(button.disabled, true, "Follow-up refresh is part of the same cleanup operation");
+      await click();
+      assert.equal(h.requests.filter((r) => r.method === "POST").length, 1);
+      if (outcome === "refresh-failure") refresh.reject(new Error("List unavailable"));
+      else refresh.resolve();
+      await pending;
+      assert.equal(h.node("toast").textContent, outcome === "partial" ? "Cleanup accepted with 1 record error."
+        : outcome === "refresh-failure" ? "List unavailable" : "Cleanup accepted.");
+    }
+    assert.equal(h.state.bulkDeleting, false);
+    assert.equal(button.disabled, false, "A later explicit cleanup remains available");
+    assert.equal(button.textContent, "Remove selected");
+    assert.equal(h.state.selectedShares.has("share-other"), true);
+    h.state.selectedJobs.clear(); h.state.selectedAssets.clear(); h.state.selectedShares.clear();
+    h.context.updateSelectionSummary();
+    assert.equal(button.disabled, true, "No selection stays disabled after completion");
+  }
+
+  for (const phase of ["confirmation", "mutation", "refresh"]) {
+    const h = harness(), old = deferred(), next = deferred(), oldRefresh = deferred();
+    const click = h.node("bulkDeleteButton").events.get("click");
+    const accepted = { accepted: { jobIds: [], assetIds: [], shareIds: ["first"] }, errors: {} };
+    let posts = 0;
+    h.context.respond = async (path, options) => {
+      if (options.method === "POST") return ++posts === 1 ? old.promise : next.promise;
+      await oldRefresh.promise;
+      return { jobs: [], assets: [], shares: [], nextCursor: null };
+    };
+    h.state.selectedShares.add("first");
+    const pending = click();
+    if (phase === "confirmation") {
+      h.context.showLogin();
+      await pending;
+      assert.equal(posts, 0);
+      assert.equal(h.state.bulkDeleting, false);
+      continue;
+    }
+    h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    if (phase === "refresh") { old.resolve(accepted); await new Promise(setImmediate); }
+    h.context.showLogin();
+    assert.equal(h.state.bulkDeleting, false);
+    h.context.showApp(user, "new-csrf", allowance("available"));
+    h.state.selectedShares.add("second");
+    const current = click();
+    h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assert.equal(posts, 2);
+    old.resolve(accepted); oldRefresh.resolve();
+    await pending;
+    assert.equal(h.state.bulkDeleting, true, "An old completion cannot unlock a new session's cleanup");
+    assert.equal(h.node("bulkDeleteButton").disabled, true);
+    assert.equal(h.node("toast").textContent, "");
+    next.resolve(new Response(JSON.stringify({ detail: "Current request failed" }), { status: 403 }));
+    await current;
+    assert.equal(h.state.bulkDeleting, false);
+    assert.equal(h.node("toast").textContent, "Current request failed");
+  }
+
+  {
+    const h = harness();
+    h.state.selectedShares.add("first");
+    const pending = h.node("bulkDeleteButton").events.get("click")();
+    h.node("confirmCancel").events.get("click")();
+    await pending;
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.state.bulkDeleting, false);
+  }
+
   for (const outcome of ["success", "refresh-failure", "stale-list", "delete-rejected", "reset-delete", "reset-refresh"]) {
     const h = harness(), mutation = deferred(), inventory = deferred();
     const shares = ["first", "other"].map((id) => ({ id, filename: `${id}.glb`, expiresAt: 1e10, revokedAt: null }));

@@ -5,7 +5,7 @@ const state = {
   csrf: "", jobs: [], assets: [], shares: [], selectedId: null, engine: null, viewer: null,
   viewerArtifact: null, viewerAttempt: null, pollTimer: null, pollRefresh: null, toastTimer: null, epoch: 0, controllers: new Set(),
   foregroundRequests: new Set(), principal: "", principalMarker: "", jobCursor: null, assetCursor: null, shareCursor: null,
-  selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(),
+  selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(), bulkDeleting: false,
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -352,6 +352,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.selectedAssets.clear();
   state.selectedShares.clear();
   state.revokedShares.clear();
+  state.bulkDeleting = false;
   state.selectedId = null;
   state.engine = null;
   state.principal = "";
@@ -631,7 +632,9 @@ function updateSelectionSummary() {
   byId("selectionSummary").textContent = total
     ? `${selected.join(" · ")} selected`
     : "Nothing selected";
-  byId("bulkDeleteButton").disabled = total === 0;
+  const button = byId("bulkDeleteButton");
+  button.disabled = state.bulkDeleting || total === 0;
+  button.textContent = state.bulkDeleting ? "Removing…" : "Remove selected";
 }
 
 function inventoryRow({ id, name, meta, selected, disabled = false, actionLabel, onSelect, onAction }) {
@@ -1666,20 +1669,25 @@ byId("copyShare").addEventListener("click", async () => {
   }
 });
 byId("bulkDeleteButton").addEventListener("click", async () => {
-  const total = state.selectedJobs.size + state.selectedAssets.size + state.selectedShares.size;
+  if (state.bulkDeleting) return;
+  const epoch = state.epoch;
+  const selection = {
+    jobIds: [...state.selectedJobs],
+    assetIds: [...state.selectedAssets],
+    shareIds: [...state.selectedShares],
+  };
+  const total = Object.values(selection).reduce((sum, ids) => sum + ids.length, 0);
   if (!total || !await confirmAction("Remove selected items?", `${total} selected item${total === 1 ? "" : "s"} will be permanently removed, including linked files and shares.`, "Remove selected")) return;
-  const button = byId("bulkDeleteButton");
-  button.disabled = true;
+  if (epoch !== state.epoch || state.bulkDeleting) return;
+  state.bulkDeleting = true;
+  updateSelectionSummary();
   try {
     const result = await api("/api/bulk-delete", {
       method: "POST",
       idempotent: true,
-      json: {
-        jobIds: [...state.selectedJobs],
-        assetIds: [...state.selectedAssets],
-        shareIds: [...state.selectedShares],
-      },
+      json: selection,
     });
+    if (epoch !== state.epoch) return;
     Object.values(result.accepted).flat().forEach((id) => {
       state.selectedJobs.delete(id);
       state.selectedAssets.delete(id);
@@ -1687,9 +1695,12 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
     });
     await Promise.all([loadJobs({ selectNewest: true }), loadInventory()]);
     const failures = Object.keys(result.errors).length;
-    toast(failures ? `Cleanup accepted with ${failures} record error${failures === 1 ? "" : "s"}.` : "Cleanup accepted.");
-  } catch (error) { toast(error.message); }
-  finally { updateSelectionSummary(); }
+    if (epoch === state.epoch) toast(failures ? `Cleanup accepted with ${failures} record error${failures === 1 ? "" : "s"}.` : "Cleanup accepted.");
+  } catch (error) {
+    if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  } finally {
+    if (epoch === state.epoch) { state.bulkDeleting = false; updateSelectionSummary(); }
+  }
 });
 
 function stopPlayback() { timeline.stop(); }

@@ -173,6 +173,42 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const failureCount of [0, 1, 2]) {
+    const h = harness(), sharesRead = deferred(), assetRead = deferred();
+    const shares = ["accepted", ...Array.from({ length: Math.max(failureCount, 1) }, (_, i) => `failed-${i}`)]
+      .map(id => ({ id, filename: `${id}.glb`, expiresAt: 1e10 }));
+    h.state.shares = shares;
+    h.state.selectedShares.add("accepted");
+    shares.slice(1, failureCount + 1).forEach(s => h.state.selectedShares.add(s.id));
+    h.context.renderShares();
+    h.context.respond = async (path, options) => {
+      if (options.method === "POST") return { accepted: { jobs: [], assets: [], shares: ["accepted"] },
+        errors: Object.fromEntries(Array.from({ length: failureCount }, (_, i) => [`failed-${i}`, "Unavailable"])) };
+      if (path.startsWith("/api/assets")) return assetRead.promise;
+      if (path.startsWith("/api/shares")) return sharesRead.promise;
+      return { jobs: [], nextCursor: null };
+    };
+    const pending = h.node("bulkDeleteButton").events.get("click")();
+    h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assert.equal(h.state.revokedShares.has("accepted"), true);
+    assert.equal(h.state.revokedShares.has("failed-0"), false);
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true);
+    assert.equal(h.state.selectedShares.has("accepted"), false);
+    assert.equal(h.state.selectedShares.has("failed-0"), failureCount > 0);
+    assetRead.reject(new Error("Uploads unavailable"));
+    await new Promise(setImmediate);
+    assert.equal(h.state.bulkDeleting, true, "One failed refresh must not unlock cleanup while another list is pending");
+    assert.equal(h.node("toast").textContent, "");
+    sharesRead.resolve({ shares, nextCursor: null });
+    await pending;
+    const expected = failureCount ? `Cleanup accepted with ${failureCount} record error${failureCount === 1 ? "" : "s"}.` : "Cleanup accepted.";
+    assert.equal(h.node("toast").textContent, `${expected} Some lists couldn't refresh. Reload the page to update them.`);
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true, "A stale read cannot reactivate a confirmed bulk revocation");
+    assert.equal(h.node("shareList").children[1].children[2].disabled, false);
+    assert.equal(h.state.bulkDeleting, false);
+  }
+
   for (const outcome of ["success", "partial", "rejected", "refresh-failure"]) {
     const h = harness(), mutation = deferred(), refresh = deferred();
     const button = h.node("bulkDeleteButton"), click = button.events.get("click");
@@ -204,7 +240,7 @@ async function main() {
       assert.equal(h.node("toast").textContent, "Cleanup denied");
       assert.equal(h.state.selectedJobs.has("job-first"), true);
     } else {
-      mutation.resolve({ accepted: { jobIds: outcome === "partial" ? [] : ["job-first"], assetIds: ["asset-first"], shareIds: ["share-first"] },
+      mutation.resolve({ accepted: { jobs: outcome === "partial" ? [] : ["job-first"], assets: ["asset-first"], shares: ["share-first"] },
         errors: outcome === "partial" ? { "job-first": "Unavailable" } : {} });
       await new Promise(setImmediate);
       h.context.updateSelectionSummary();
@@ -215,7 +251,7 @@ async function main() {
       else refresh.resolve();
       await pending;
       assert.equal(h.node("toast").textContent, outcome === "partial" ? "Cleanup accepted with 1 record error."
-        : outcome === "refresh-failure" ? "List unavailable" : "Cleanup accepted.");
+        : outcome === "refresh-failure" ? "Cleanup accepted. Some lists couldn't refresh. Reload the page to update them." : "Cleanup accepted.");
     }
     assert.equal(h.state.bulkDeleting, false);
     assert.equal(button.disabled, false, "A later explicit cleanup remains available");
@@ -229,7 +265,7 @@ async function main() {
   for (const phase of ["confirmation", "mutation", "refresh"]) {
     const h = harness(), old = deferred(), next = deferred(), oldRefresh = deferred();
     const click = h.node("bulkDeleteButton").events.get("click");
-    const accepted = { accepted: { jobIds: [], assetIds: [], shareIds: ["first"] }, errors: {} };
+    const accepted = { accepted: { jobs: [], assets: [], shares: ["first"] }, errors: {} };
     let posts = 0;
     h.context.respond = async (path, options) => {
       if (options.method === "POST") return ++posts === 1 ? old.promise : next.promise;

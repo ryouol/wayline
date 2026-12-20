@@ -1693,9 +1693,14 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
       state.selectedAssets.delete(id);
       state.selectedShares.delete(id);
     });
-    await Promise.all([loadJobs({ selectNewest: true }), loadInventory()]);
+    result.accepted.shares.forEach((id) => state.revokedShares.add(id));
+    renderShares();
+    updateSelectionSummary();
+    const refresh = await Promise.allSettled([loadJobs({ selectNewest: true }), loadAssets(), loadShares()]);
     const failures = Object.keys(result.errors).length;
-    if (epoch === state.epoch) toast(failures ? `Cleanup accepted with ${failures} record error${failures === 1 ? "" : "s"}.` : "Cleanup accepted.");
+    const message = failures ? `Cleanup accepted with ${failures} record error${failures === 1 ? "" : "s"}.` : "Cleanup accepted.";
+    if (epoch === state.epoch) toast(refresh.some((result) => result.status === "rejected")
+      ? `${message} Some lists couldn't refresh. Reload the page to update them.` : message);
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
   } finally {

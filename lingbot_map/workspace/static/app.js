@@ -759,6 +759,7 @@ async function loadInventory() {
 }
 
 async function deleteAsset(asset) {
+  const epoch = state.epoch;
   if (!asset.deletable) {
     toast(asset.deleteBlockedReason);
     return;
@@ -766,10 +767,21 @@ async function deleteAsset(asset) {
   if (!await confirmAction("Delete this upload?", `“${asset.name}” will be permanently removed.`, "Delete upload")) return;
   try {
     await api(`/api/assets/${encodeURIComponent(asset.id)}`, { method: "DELETE", idempotent: true });
+    if (epoch !== state.epoch) return;
     state.selectedAssets.delete(asset.id);
-    await loadAssets();
-    toast("Upload deletion accepted.");
-  } catch (error) { toast(error.message); }
+    renderAssets();
+    updateSelectionSummary();
+    let refreshed = true;
+    try { await loadAssets(); }
+    catch (error) {
+      if (epoch !== state.epoch || error?.name === "AbortError") return;
+      refreshed = false;
+    }
+    if (epoch === state.epoch) toast(refreshed ? "Upload deletion accepted."
+      : "Upload deletion accepted, but the list couldn't refresh. Use Refresh to update it.");
+  } catch (error) {
+    if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  }
 }
 
 async function revokeShare(share) {
@@ -1620,16 +1632,26 @@ byId("cancelButton").addEventListener("click", async () => {
   } catch (error) { toast(error.message); }
 });
 async function deleteJob(jobId) {
+  const epoch = state.epoch;
   if (!jobId || !await confirmAction("Delete this scene?", "Its source video, artifacts, and share links will also be removed. This cannot be undone.", "Delete scene")) return;
   try {
     await api(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE", idempotent: true });
+    if (epoch !== state.epoch) return;
     state.jobs = state.jobs.filter((job) => job.id !== jobId);
     state.selectedJobs.delete(jobId);
     const deletedSelection = state.selectedId === jobId;
     if (deletedSelection) { state.selectedId = null; updateSceneLocation(null, { replace: true }); clearDetail(); }
-    await Promise.all([loadJobs({ selectNewest: deletedSelection, preserveLoaded: true }), loadInventory()]);
-    toast("Deletion accepted. Stored objects are being removed.");
-  } catch (error) { toast(error.message); }
+    renderJobs();
+    updateSelectionSummary();
+    const refresh = await Promise.allSettled([
+      loadJobs({ selectNewest: deletedSelection, preserveLoaded: true }), loadAssets(), loadShares(),
+    ]);
+    const message = "Deletion accepted. Stored objects are being removed.";
+    if (epoch === state.epoch) toast(refresh.some((result) => result.status === "rejected")
+      ? `${message} Some lists couldn't refresh. Reload the page to update them.` : message);
+  } catch (error) {
+    if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  }
 }
 byId("deleteButton").addEventListener("click", () => deleteJob(state.selectedId));
 

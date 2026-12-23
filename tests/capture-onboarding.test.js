@@ -173,6 +173,85 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const kind of ["scene", "upload"]) {
+    for (const outcome of ["accepted", "rejected", "reset-mutation", "reset-refresh"]) {
+      const h = harness(), mutation = deferred(), refresh = deferred();
+      const item = { id: "removed", name: "Walkthrough.mp4", displayName: "Kitchen", state: "failed", deletable: true };
+      const selected = kind === "scene" ? h.state.selectedJobs : h.state.selectedAssets;
+      h.state[kind === "scene" ? "jobs" : "assets"] = [item];
+      selected.add(item.id);
+      h.context[kind === "scene" ? "renderJobs" : "renderAssets"]();
+      h.context.respond = async (_path, options) => options.method === "DELETE" ? mutation.promise : refresh.promise;
+      const pending = kind === "scene" ? h.context.deleteJob(item.id) : h.context.deleteAsset(item);
+      h.node("confirmAccept").events.get("click")();
+      await new Promise(setImmediate);
+      assert.equal(selected.has(item.id), true, "A pending deletion must retain the selection");
+      assert.equal(h.node("toast").textContent, "");
+      if (outcome === "rejected") {
+        mutation.resolve(new Response(JSON.stringify({ detail: "Deletion denied" }), { status: 403 }));
+        await pending;
+        assert.equal(selected.has(item.id), true);
+        assert.equal(h.node("toast").textContent, "Deletion denied");
+        assert.equal(h.requests.length, 1, "A rejected deletion must not refresh or claim acceptance");
+        continue;
+      }
+      if (outcome === "reset-mutation") {
+        h.context.showLogin();
+        h.context.showApp(user, "new-csrf", allowance("available"));
+        h.context.toast("Current session feedback");
+        h.state.selectedId = "new-scene";
+        mutation.reject(new Error("Old deletion failed"));
+      } else {
+        mutation.resolve({ state: "deleting" });
+        await new Promise(setImmediate);
+        assert.equal(selected.has(item.id), false, "Acceptance updates selection before the refresh finishes");
+        if (kind === "scene") {
+          assert.equal(h.state.jobs.length, 0);
+        } else {
+          assert.equal(h.node("assetList").children[0].children[0].children[0].checked, false,
+            "The retained upload row immediately reflects deselection");
+        }
+        assert.equal(h.node("toast").textContent, "", "Completion waits for refresh results");
+        if (outcome === "reset-refresh") {
+          h.context.showLogin();
+          h.context.showApp(user, "new-csrf", allowance("available"));
+          h.context.toast("Current session feedback");
+          h.state.selectedId = "new-scene";
+        }
+        refresh.reject(new Error("List unavailable"));
+      }
+      await pending;
+      if (outcome.startsWith("reset")) {
+        assert.equal(h.node("toast").textContent, "Current session feedback");
+        assert.equal(h.state.selectedId, "new-scene");
+      } else {
+        assert.match(h.node("toast").textContent, /deletion accepted|Deletion accepted/);
+        assert.match(h.node("toast").textContent, /couldn't refresh/);
+        assert.match(h.node("toast").textContent, kind === "scene" ? /Reload the page/ : /Use Refresh/);
+      }
+      assert.equal(h.requests.filter((r) => r.method === "DELETE").length, 1);
+    }
+  }
+  {
+    const h = harness(), assets = deferred(), shares = deferred();
+    h.state.jobs = [{ id: "removed", displayName: "Kitchen", state: "failed" }];
+    h.context.respond = async (path, options) => {
+      if (options.method === "DELETE") return { state: "deleting" };
+      if (path.startsWith("/api/assets")) return assets.promise;
+      if (path.startsWith("/api/shares")) return shares.promise;
+      return { jobs: [], nextCursor: null };
+    };
+    const pending = h.context.deleteJob("removed");
+    h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assets.reject(new Error("Uploads unavailable"));
+    await new Promise(setImmediate);
+    assert.equal(h.node("toast").textContent, "", "One failed list cannot finish feedback while another is pending");
+    shares.resolve({ shares: [], nextCursor: null });
+    await pending;
+    assert.equal(h.node("toast").textContent,
+      "Deletion accepted. Stored objects are being removed. Some lists couldn't refresh. Reload the page to update them.");
+  }
   for (const failureCount of [0, 1, 2]) {
     const h = harness(), sharesRead = deferred(), assetRead = deferred();
     const shares = ["accepted", ...Array.from({ length: Math.max(failureCount, 1) }, (_, i) => `failed-${i}`)]

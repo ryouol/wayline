@@ -1626,10 +1626,25 @@ byId("loadMoreShares").addEventListener("click", () => loadShares({ append: true
 byId("refreshInventoryButton").addEventListener("click", () => loadInventory().catch(report));
 byId("cancelButton").addEventListener("click", async () => {
   if (!state.selectedId) return;
+  const epoch = state.epoch, jobId = state.selectedId;
+  const name = state.jobs.find((job) => job.id === jobId)?.displayName;
   try {
-    await api(`/api/jobs/${encodeURIComponent(state.selectedId)}/cancel`, { method: "POST", idempotent: true });
-    await loadJobs();
-  } catch (error) { toast(error.message); }
+    const result = await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", idempotent: true });
+    if (epoch !== state.epoch) return;
+    let refreshed = true;
+    try { await loadJobs(); }
+    catch (error) {
+      if (epoch !== state.epoch || error?.name === "AbortError") return;
+      refreshed = false;
+    }
+    const target = name ? ` for “${name}”` : "";
+    const message = result.state === "cancelled" ? `Scene creation cancelled${target}.`
+      : `Cancellation requested${target}. Processing may still be stopping.`;
+    if (epoch === state.epoch) toast(message
+      + (refreshed ? "" : " The workspace couldn't refresh. Use Refresh scenes to check its status."));
+  } catch (error) {
+    if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  }
 });
 async function deleteJob(jobId) {
   const epoch = state.epoch;

@@ -173,6 +173,74 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const responseState of ["cancelled", "cancelling"]) {
+    for (const outcome of ["success", "refresh-failure", "detail-failure", "rejected", "switch-selection", "reset-mutation", "reset-refresh"]) {
+      const h = harness(), mutation = deferred(), refresh = deferred();
+      const name = "Kitchen <b>north</b>";
+      const job = { id: "requested", displayName: name, state: responseState === "cancelled" ? "queued" : "running" };
+      const other = { id: "other", displayName: "Bedroom", state: "running" };
+      h.state.jobs = [job, other];
+      h.state.selectedId = job.id;
+      h.context.respond = async (path, options) => {
+        if (options.method === "POST") {
+          assert.equal(path, "/api/jobs/requested/cancel");
+          return mutation.promise;
+        }
+        assert.ok(path.startsWith("/api/jobs?"));
+        return refresh.promise;
+      };
+      if (outcome === "detail-failure") h.context.renderJobDetail = async () => { throw new Error("Details unavailable"); };
+      const pending = h.node("cancelButton").events.get("click")();
+      assert.equal(h.node("toast").textContent, "", "A pending mutation cannot claim cancellation");
+      if (outcome === "rejected") {
+        mutation.resolve(new Response(JSON.stringify({ detail: "Cancellation denied" }), { status: 409 }));
+        await pending;
+        assert.equal(h.node("toast").textContent, "Cancellation denied");
+        assert.equal(h.requests.length, 1, "A rejection must not refresh or claim acceptance");
+        assert.equal(h.state.selectedId, job.id);
+        continue;
+      }
+      if (outcome === "switch-selection") {
+        h.state.selectedId = other.id;
+        job.displayName = "Renamed after submission";
+      }
+      if (outcome === "reset-mutation") {
+        h.context.showLogin();
+        h.context.showApp(user, "new-csrf", allowance("available"));
+        h.context.toast("Current session feedback");
+        h.state.selectedId = other.id;
+        mutation.reject(new Error("Old cancellation failed"));
+      } else {
+        mutation.resolve({ state: responseState });
+        await new Promise(setImmediate);
+        assert.equal(h.node("toast").textContent, "", "Feedback awaits the refresh result");
+        if (outcome === "reset-refresh") {
+          h.context.showLogin();
+          h.context.showApp(user, "new-csrf", allowance("available"));
+          h.context.toast("Current session feedback");
+          h.state.selectedId = other.id;
+        }
+        if (["refresh-failure", "reset-refresh"].includes(outcome)) refresh.reject(new Error("List unavailable"));
+        else refresh.resolve({ jobs: [{ ...job, state: responseState === "cancelled" ? "cancelled" : "running" }, other], nextCursor: null });
+      }
+      await pending;
+      if (outcome.startsWith("reset")) {
+        assert.equal(h.node("toast").textContent, "Current session feedback");
+        assert.equal(h.state.selectedId, other.id);
+      } else {
+        const message = responseState === "cancelled" ? `Scene creation cancelled for “${name}”.`
+          : `Cancellation requested for “${name}”. Processing may still be stopping.`;
+        const guidance = outcome.endsWith("failure") ? " The workspace couldn't refresh. Use Refresh scenes to check its status." : "";
+        assert.equal(h.node("toast").textContent, message + guidance,
+          "Feedback uses the accepted server state and the original literal scene name");
+        assert.equal(h.state.selectedId, outcome === "switch-selection" ? other.id : job.id);
+      }
+      const requests = h.requests.filter((r) => r.method === "POST");
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].options.headers.get("Idempotency-Key"), "request-id");
+      assert.equal(requests[0].options.headers.get("X-CSRF-Token"), "csrf");
+    }
+  }
   for (const kind of ["scene", "upload"]) {
     for (const outcome of ["accepted", "rejected", "reset-mutation", "reset-refresh"]) {
       const h = harness(), mutation = deferred(), refresh = deferred();

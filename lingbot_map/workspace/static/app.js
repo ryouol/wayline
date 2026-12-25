@@ -6,6 +6,7 @@ const state = {
   viewerArtifact: null, viewerAttempt: null, pollTimer: null, pollRefresh: null, toastTimer: null, epoch: 0, controllers: new Set(),
   foregroundRequests: new Set(), principal: "", principalMarker: "", jobCursor: null, assetCursor: null, shareCursor: null,
   selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(), bulkDeleting: false,
+  pendingCancellations: new Set(),
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -293,6 +294,7 @@ function clearDetail() {
   byId("jobMessage").textContent = "";
   byId("viewerStatus").textContent = "Waiting for a scene.";
   byId("cancelButton").hidden = true;
+  renderCancellationState();
   byId("deleteButton").hidden = true;
   stopPlayback();
   timeline.attach(null);
@@ -352,6 +354,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.selectedAssets.clear();
   state.selectedShares.clear();
   state.revokedShares.clear();
+  state.pendingCancellations.clear();
   state.bulkDeleting = false;
   state.selectedId = null;
   state.engine = null;
@@ -967,6 +970,7 @@ async function renderJobDetail({ background = false, summary = null, retryPrevie
   byId("detailMeta").textContent = `Created ${formatDate(job.createdAt)}${job.expiresAt != null ? ` · ${expiryLabel(job)}` : ""}`;
   updateProgress(job);
   byId("cancelButton").hidden = terminalStates.has(job.state);
+  renderCancellationState();
   byId("deleteButton").hidden = !terminalStates.has(job.state);
   byId("jobMessage").textContent = job.error?.message || (job.state === "cancelled" ? "Scene creation was cancelled." : "");
   byId("jobMessage").classList.toggle("success-message", job.state === "ready");
@@ -1624,10 +1628,17 @@ byId("refreshButton").addEventListener("click", () => Promise.all([loadJobs(), r
 byId("loadMoreAssets").addEventListener("click", () => loadAssets({ append: true }).catch(report));
 byId("loadMoreShares").addEventListener("click", () => loadShares({ append: true }).catch(report));
 byId("refreshInventoryButton").addEventListener("click", () => loadInventory().catch(report));
+function renderCancellationState() {
+  const pending = state.pendingCancellations.has(state.selectedId);
+  byId("cancelButton").disabled = pending;
+  byId("cancelButton").textContent = pending ? "Cancelling…" : "Cancel";
+}
 byId("cancelButton").addEventListener("click", async () => {
-  if (!state.selectedId) return;
+  if (!state.selectedId || state.pendingCancellations.has(state.selectedId)) return;
   const epoch = state.epoch, jobId = state.selectedId;
   const name = state.jobs.find((job) => job.id === jobId)?.displayName;
+  state.pendingCancellations.add(jobId);
+  renderCancellationState();
   try {
     const result = await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", idempotent: true });
     if (epoch !== state.epoch) return;
@@ -1644,6 +1655,11 @@ byId("cancelButton").addEventListener("click", async () => {
       + (refreshed ? "" : " The workspace couldn't refresh. Use Refresh scenes to check its status."));
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  } finally {
+    if (epoch === state.epoch) {
+      state.pendingCancellations.delete(jobId);
+      renderCancellationState();
+    }
   }
 });
 async function deleteJob(jobId) {

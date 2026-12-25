@@ -177,7 +177,7 @@ async function main() {
     for (const outcome of ["success", "refresh-failure", "detail-failure", "rejected", "switch-selection", "reset-mutation", "reset-refresh"]) {
       const h = harness(), mutation = deferred(), refresh = deferred();
       const name = "Kitchen <b>north</b>";
-      const job = { id: "requested", displayName: name, state: responseState === "cancelled" ? "queued" : "running" };
+      const job = { id: "requested", displayName: name, state: responseState === "cancelled" ? "queued" : "running", provenance: {} };
       const other = { id: "other", displayName: "Bedroom", state: "running" };
       h.state.jobs = [job, other];
       h.state.selectedId = job.id;
@@ -192,9 +192,17 @@ async function main() {
       if (outcome === "detail-failure") h.context.renderJobDetail = async () => { throw new Error("Details unavailable"); };
       const pending = h.node("cancelButton").events.get("click")();
       assert.equal(h.node("toast").textContent, "", "A pending mutation cannot claim cancellation");
+      assert.equal(h.node("cancelButton").disabled, true);
+      assert.equal(h.node("cancelButton").textContent, "Cancelling…");
+      await h.renderRealJobDetail({ background: true, summary: job });
+      assert.equal(h.node("cancelButton").disabled, true, "Metadata refresh preserves the pending state");
+      await h.node("cancelButton").events.get("click")();
+      assert.equal(h.requests.length, 1, "Repeated activation cannot submit a second pending cancellation");
       if (outcome === "rejected") {
         mutation.resolve(new Response(JSON.stringify({ detail: "Cancellation denied" }), { status: 409 }));
         await pending;
+        assert.equal(h.node("cancelButton").disabled, false, "A rejected cancellation can be retried");
+        assert.equal(h.node("cancelButton").textContent, "Cancel");
         assert.equal(h.node("toast").textContent, "Cancellation denied");
         assert.equal(h.requests.length, 1, "A rejection must not refresh or claim acceptance");
         assert.equal(h.state.selectedId, job.id);
@@ -214,6 +222,11 @@ async function main() {
         mutation.resolve({ state: responseState });
         await new Promise(setImmediate);
         assert.equal(h.node("toast").textContent, "", "Feedback awaits the refresh result");
+        if (outcome !== "switch-selection") {
+          await h.node("cancelButton").events.get("click")();
+          assert.equal(h.node("cancelButton").disabled, true, "Pending refresh cannot submit another cancellation");
+          assert.equal(h.requests.filter((r) => r.method === "POST").length, 1);
+        }
         if (outcome === "reset-refresh") {
           h.context.showLogin();
           h.context.showApp(user, "new-csrf", allowance("available"));
@@ -224,6 +237,8 @@ async function main() {
         else refresh.resolve({ jobs: [{ ...job, state: responseState === "cancelled" ? "cancelled" : "running" }, other], nextCursor: null });
       }
       await pending;
+      assert.equal(h.node("cancelButton").disabled, false);
+      assert.equal(h.node("cancelButton").textContent, "Cancel");
       if (outcome.startsWith("reset")) {
         assert.equal(h.node("toast").textContent, "Current session feedback");
         assert.equal(h.state.selectedId, other.id);
@@ -240,6 +255,75 @@ async function main() {
       assert.equal(requests[0].options.headers.get("Idempotency-Key"), "request-id");
       assert.equal(requests[0].options.headers.get("X-CSRF-Token"), "csrf");
     }
+  }
+  {
+    const h = harness(), first = deferred(), second = deferred();
+    const jobs = ["first", "second"].map((id) => ({ id, displayName: id, state: "running", provenance: {} }));
+    h.state.jobs = jobs;
+    h.context.respond = async (path, options) => options.method === "POST"
+      ? (path === "/api/jobs/first/cancel" ? first.promise : second.promise) : { jobs, nextCursor: null };
+    h.state.selectedId = "first";
+    const pendingFirst = h.node("cancelButton").events.get("click")();
+    h.state.selectedId = "second";
+    await h.renderRealJobDetail({ background: true, summary: jobs[1] });
+    assert.equal(h.node("cancelButton").disabled, false, "Another scene remains cancellable");
+    const pendingSecond = h.node("cancelButton").events.get("click")();
+    h.state.selectedId = "first";
+    await h.renderRealJobDetail({ background: true, summary: jobs[0] });
+    assert.equal(h.node("cancelButton").disabled, true, "Returning to a pending scene keeps it disabled");
+    await h.node("cancelButton").events.get("click")();
+    assert.equal(h.requests.filter((r) => r.method === "POST").length, 2);
+    h.state.selectedId = "second";
+    first.resolve({ state: "cancelling" });
+    await pendingFirst;
+    assert.equal(h.node("cancelButton").disabled, true, "The first completion cannot unlock the second scene");
+    assert.equal(h.node("cancelButton").textContent, "Cancelling…");
+    second.resolve({ state: "cancelling" });
+    await pendingSecond;
+    assert.equal(h.node("cancelButton").disabled, false);
+  }
+  for (const oldOutcome of ["accepted", "rejected"]) {
+    const h = harness(), old = deferred(), current = deferred();
+    const job = { id: "same-scene", displayName: "Studio", state: "running" };
+    h.state.jobs = [job]; h.state.selectedId = job.id;
+    let submissions = 0;
+    h.context.respond = async (_path, options) => options.method === "POST"
+      ? (++submissions === 1 ? old.promise : current.promise) : { jobs: [job], nextCursor: null };
+    const oldPending = h.node("cancelButton").events.get("click")();
+    h.context.showLogin();
+    assert.equal(h.node("cancelButton").disabled, false, "Session reset clears the pending action");
+    assert.equal(h.node("cancelButton").textContent, "Cancel");
+    h.context.showApp(user, "new-csrf", allowance("available"));
+    h.state.jobs = [job]; h.state.selectedId = job.id;
+    const currentPending = h.node("cancelButton").events.get("click")();
+    assert.equal(submissions, 2, "A new session can request cancellation for the same scene");
+    if (oldOutcome === "accepted") old.resolve({ state: "cancelling" });
+    else old.reject(new Error("Old request failed"));
+    await oldPending;
+    assert.equal(h.node("cancelButton").disabled, true, "An old session cannot unlock the current request");
+    assert.equal(h.node("toast").textContent, "");
+    await h.node("cancelButton").events.get("click")();
+    assert.equal(submissions, 2);
+    current.resolve({ state: "cancelling" });
+    await currentPending;
+    assert.equal(h.node("cancelButton").disabled, false);
+    assert.equal(h.node("toast").textContent, "Cancellation requested for “Studio”. Processing may still be stopping.");
+  }
+  {
+    const h = harness();
+    const job = { id: "retry", displayName: "Kitchen", state: "running" };
+    h.state.jobs = [job]; h.state.selectedId = job.id;
+    let submissions = 0;
+    h.context.respond = async (_path, options) => {
+      if (options.method !== "POST") return { jobs: [job], nextCursor: null };
+      return ++submissions === 1 ? new Response(JSON.stringify({ detail: "Try again" }), { status: 409 }) : { state: "cancelling" };
+    };
+    await h.node("cancelButton").events.get("click")();
+    assert.equal(h.node("cancelButton").disabled, false);
+    assert.equal(h.node("toast").textContent, "Try again");
+    await h.node("cancelButton").events.get("click")();
+    assert.equal(submissions, 2, "A settled failure allows an explicit retry");
+    assert.equal(h.node("toast").textContent, "Cancellation requested for “Kitchen”. Processing may still be stopping.");
   }
   for (const kind of ["scene", "upload"]) {
     for (const outcome of ["accepted", "rejected", "reset-mutation", "reset-refresh"]) {

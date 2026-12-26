@@ -328,23 +328,42 @@ async function main() {
   for (const kind of ["scene", "upload"]) {
     for (const outcome of ["accepted", "rejected", "reset-mutation", "reset-refresh"]) {
       const h = harness(), mutation = deferred(), refresh = deferred();
-      const item = { id: "removed", name: "Walkthrough.mp4", displayName: "Kitchen", state: "failed", deletable: true };
+      const item = { id: "removed", name: "Walkthrough.mp4", displayName: "Kitchen", state: "failed", deletable: true, provenance: {} };
       const selected = kind === "scene" ? h.state.selectedJobs : h.state.selectedAssets;
       h.state[kind === "scene" ? "jobs" : "assets"] = [item];
+      if (kind === "scene") h.state.selectedId = item.id;
+      const rowAction = () => h.node(kind === "scene" ? "managementJobList" : "assetList").children[0].children[2];
+      const remove = () => kind === "scene" ? h.context.deleteJob(item.id) : h.context.deleteAsset(item);
       selected.add(item.id);
       h.context[kind === "scene" ? "renderJobs" : "renderAssets"]();
       h.context.respond = async (_path, options) => options.method === "DELETE" ? mutation.promise : refresh.promise;
-      const pending = kind === "scene" ? h.context.deleteJob(item.id) : h.context.deleteAsset(item);
+      const pending = remove();
       h.node("confirmAccept").events.get("click")();
       await new Promise(setImmediate);
       assert.equal(selected.has(item.id), true, "A pending deletion must retain the selection");
       assert.equal(h.node("toast").textContent, "");
+      assert.equal(rowAction().disabled, true);
+      assert.equal(rowAction().textContent, "Deleting…");
+      h.context[kind === "scene" ? "renderManagedJobs" : "renderAssets"]();
+      assert.equal(rowAction().disabled, true, "A list render cannot unlock a pending deletion");
+      if (kind === "scene") {
+        await h.renderRealJobDetail({ background: true, summary: item });
+        assert.equal(h.node("deleteButton").disabled, true);
+        assert.equal(h.node("deleteButton").textContent, "Deleting…");
+      }
+      await remove();
+      await h.node("bulkDeleteButton").events.get("click")();
+      assert.equal(h.node("confirmDialog").open, false, "Pending deletion blocks repeated and bulk confirmation");
+      assert.equal(h.requests.length, 1);
+      assert.equal(h.node("bulkDeleteButton").disabled, true);
       if (outcome === "rejected") {
         mutation.resolve(new Response(JSON.stringify({ detail: "Deletion denied" }), { status: 403 }));
         await pending;
         assert.equal(selected.has(item.id), true);
         assert.equal(h.node("toast").textContent, "Deletion denied");
         assert.equal(h.requests.length, 1, "A rejected deletion must not refresh or claim acceptance");
+        assert.equal(rowAction().disabled, false);
+        assert.equal(rowAction().textContent, "Delete");
         continue;
       }
       if (outcome === "reset-mutation") {
@@ -364,6 +383,10 @@ async function main() {
             "The retained upload row immediately reflects deselection");
         }
         assert.equal(h.node("toast").textContent, "", "Completion waits for refresh results");
+        await remove();
+        await h.node("bulkDeleteButton").events.get("click")();
+        assert.equal(h.node("confirmDialog").open, false, "Pending refresh retains the operation guard");
+        assert.equal(h.requests.filter((r) => r.method === "DELETE").length, 1);
         if (outcome === "reset-refresh") {
           h.context.showLogin();
           h.context.showApp(user, "new-csrf", allowance("available"));
@@ -382,6 +405,68 @@ async function main() {
         assert.match(h.node("toast").textContent, kind === "scene" ? /Reload the page/ : /Use Refresh/);
       }
       assert.equal(h.requests.filter((r) => r.method === "DELETE").length, 1);
+    }
+  }
+  for (const kind of ["scene", "upload"]) {
+    for (const oldOutcome of ["accepted", "rejected"]) {
+      const h = harness(), old = deferred(), current = deferred();
+      const item = { id: "same-item", displayName: "Kitchen", name: "Walkthrough.mp4", state: "failed", deletable: true };
+      const field = kind === "scene" ? "jobs" : "assets", list = kind === "scene" ? "managementJobList" : "assetList";
+      const remove = () => kind === "scene" ? h.context.deleteJob(item.id) : h.context.deleteAsset(item);
+      h.state[field] = [item];
+      let mutations = 0;
+      h.context.respond = async (_path, options) => options.method === "DELETE"
+        ? (++mutations === 1 ? old.promise : current.promise) : { jobs: [], assets: [], shares: [], nextCursor: null };
+      const oldPending = remove(); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      h.context.showLogin(); h.context.showApp(user, "new-csrf", allowance("available")); h.state[field] = [item];
+      const newPending = remove(); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      assert.equal(mutations, 2, "Session reset permits a new request for the same item");
+      if (oldOutcome === "accepted") old.resolve({ state: "deleting" }); else old.reject(new Error("Old deletion failed"));
+      await oldPending;
+      assert.equal(h.node(list).children[0].children[2].disabled, true, "Old completion cannot unlock the new deletion");
+      assert.equal(h.node("toast").textContent, "");
+      await remove(); assert.equal(h.node("confirmDialog").open, false); assert.equal(mutations, 2);
+      current.resolve({ state: "deleting" }); await newPending;
+      assert.equal(h.node("deleteButton").disabled, false);
+    }
+    {
+      const h = harness(), first = deferred(), second = deferred();
+      const items = ["first", "second"].map(id => ({ id, displayName: id, name: id, state: "failed", deletable: true, provenance: {} }));
+      const field = kind === "scene" ? "jobs" : "assets", list = kind === "scene" ? "managementJobList" : "assetList";
+      const remove = item => kind === "scene" ? h.context.deleteJob(item.id) : h.context.deleteAsset(item);
+      h.state[field] = items;
+      h.context.respond = async (path, options) => options.method === "DELETE"
+        ? (path.endsWith("/first") ? first.promise.then(() => new Response(JSON.stringify({ detail: "Try again" }), { status: 409 })) : second.promise)
+        : { jobs: kind === "scene" ? items : [], assets: kind === "upload" ? items : [], shares: [], nextCursor: null };
+      const firstPending = remove(items[0]); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      assert.equal(h.node(list).children[1].children[2].disabled, false, "Another item remains independently deletable");
+      if (kind === "scene") {
+        h.state.selectedId = items[1].id; await h.renderRealJobDetail({ background: true, summary: items[1] });
+        assert.equal(h.node("deleteButton").disabled, false);
+      }
+      const secondPending = remove(items[1]); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      first.resolve(); await firstPending;
+      assert.equal(h.node(list).children[0].children[2].disabled, false);
+      assert.equal(h.node(list).children[1].children[2].disabled, true, "One completion cannot unlock another item");
+      const retry = remove(items[0]); h.node("confirmAccept").events.get("click")(); await retry;
+      assert.equal(h.requests.filter(r => r.method === "DELETE").length, 3, "A settled failure permits explicit retry");
+      assert.equal(h.node("toast").textContent, "Try again");
+      second.resolve({ state: "deleting" }); await secondPending;
+      assert.equal(h.node(list).children[1].children[2].disabled, false);
+    }
+    {
+      const h = harness(), bulk = deferred();
+      const item = { id: "selected", displayName: "Kitchen", name: "Walkthrough.mp4", state: "failed", deletable: true };
+      h.state[kind === "scene" ? "jobs" : "assets"] = [item];
+      h.state[kind === "scene" ? "selectedJobs" : "selectedAssets"].add(item.id);
+      h.context.respond = async () => bulk.promise;
+      const pending = h.node("bulkDeleteButton").events.get("click")(); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      await (kind === "scene" ? h.context.deleteJob(item.id) : h.context.deleteAsset(item));
+      assert.equal(h.node("confirmDialog").open, false, "Bulk cleanup blocks overlapping individual confirmation");
+      const row = h.node(kind === "scene" ? "managementJobList" : "assetList").children[0];
+      assert.equal(row.children[2].disabled, true); assert.equal(h.requests.length, 1);
+      bulk.resolve(new Response(JSON.stringify({ detail: "Cleanup denied" }), { status: 403 })); await pending;
+      assert.equal(h.node(kind === "scene" ? "managementJobList" : "assetList").children[0].children[2].disabled, false);
     }
   }
   {

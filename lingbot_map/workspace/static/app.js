@@ -7,6 +7,7 @@ const state = {
   foregroundRequests: new Set(), principal: "", principalMarker: "", jobCursor: null, assetCursor: null, shareCursor: null,
   selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(), bulkDeleting: false,
   pendingCancellations: new Set(),
+  pendingJobDeletions: new Set(), pendingAssetDeletions: new Set(),
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -296,6 +297,7 @@ function clearDetail() {
   byId("cancelButton").hidden = true;
   renderCancellationState();
   byId("deleteButton").hidden = true;
+  renderDeleteButton();
   stopPlayback();
   timeline.attach(null);
   if (state.viewer) state.viewer.destroy();
@@ -355,6 +357,8 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.selectedShares.clear();
   state.revokedShares.clear();
   state.pendingCancellations.clear();
+  state.pendingJobDeletions.clear();
+  state.pendingAssetDeletions.clear();
   state.bulkDeleting = false;
   state.selectedId = null;
   state.engine = null;
@@ -555,7 +559,8 @@ function renderManagedJobs() {
     name: job.displayName,
     meta: `${job.state} · ${expiryLabel(job) || formatDate(job.createdAt)}`,
     selected: state.selectedJobs.has(job.id),
-    actionLabel: "Delete",
+    disabled: state.bulkDeleting || state.pendingJobDeletions.has(job.id),
+    actionLabel: state.pendingJobDeletions.has(job.id) ? "Deleting…" : "Delete",
     onSelect: (checked) => {
       if (checked) state.selectedJobs.add(job.id); else state.selectedJobs.delete(job.id);
       updateSelectionSummary();
@@ -636,7 +641,7 @@ function updateSelectionSummary() {
     ? `${selected.join(" · ")} selected`
     : "Nothing selected";
   const button = byId("bulkDeleteButton");
-  button.disabled = state.bulkDeleting || total === 0;
+  button.disabled = state.bulkDeleting || hasPendingDeletion() || total === 0;
   button.textContent = state.bulkDeleting ? "Removing…" : "Remove selected";
 }
 
@@ -685,8 +690,8 @@ function renderAssets() {
       name: asset.name,
       meta: deleteBlocked ? `${metadata} · ${asset.deleteBlockedReason}` : metadata,
       selected: state.selectedAssets.has(asset.id),
-      disabled: deleteBlocked,
-      actionLabel: deleteBlocked ? `Linked to ${asset.linkedJobCount}` : "Delete",
+      disabled: deleteBlocked || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id),
+      actionLabel: state.pendingAssetDeletions.has(asset.id) ? "Deleting…" : deleteBlocked ? `Linked to ${asset.linkedJobCount}` : "Delete",
       onSelect: (checked) => {
         if (checked) state.selectedAssets.add(asset.id); else state.selectedAssets.delete(asset.id);
         updateSelectionSummary();
@@ -763,11 +768,15 @@ async function loadInventory() {
 
 async function deleteAsset(asset) {
   const epoch = state.epoch;
+  if (state.bulkDeleting || state.pendingAssetDeletions.has(asset.id)) return;
   if (!asset.deletable) {
     toast(asset.deleteBlockedReason);
     return;
   }
   if (!await confirmAction("Delete this upload?", `“${asset.name}” will be permanently removed.`, "Delete upload")) return;
+  if (epoch !== state.epoch || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id)) return;
+  state.pendingAssetDeletions.add(asset.id);
+  renderDeletionActions();
   try {
     await api(`/api/assets/${encodeURIComponent(asset.id)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
@@ -784,6 +793,11 @@ async function deleteAsset(asset) {
       : "Upload deletion accepted, but the list couldn't refresh. Use Refresh to update it.");
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  } finally {
+    if (epoch === state.epoch) {
+      state.pendingAssetDeletions.delete(asset.id);
+      renderDeletionActions();
+    }
   }
 }
 
@@ -972,6 +986,7 @@ async function renderJobDetail({ background = false, summary = null, retryPrevie
   byId("cancelButton").hidden = terminalStates.has(job.state);
   renderCancellationState();
   byId("deleteButton").hidden = !terminalStates.has(job.state);
+  renderDeleteButton();
   byId("jobMessage").textContent = job.error?.message || (job.state === "cancelled" ? "Scene creation was cancelled." : "");
   byId("jobMessage").classList.toggle("success-message", job.state === "ready");
 
@@ -1662,9 +1677,27 @@ byId("cancelButton").addEventListener("click", async () => {
     }
   }
 });
+function hasPendingDeletion() {
+  return state.pendingJobDeletions.size > 0 || state.pendingAssetDeletions.size > 0;
+}
+function renderDeleteButton() {
+  const pending = state.pendingJobDeletions.has(state.selectedId);
+  byId("deleteButton").disabled = state.bulkDeleting || pending;
+  byId("deleteButton").textContent = pending ? "Deleting…" : "Delete";
+}
+function renderDeletionActions() {
+  renderDeleteButton();
+  renderManagedJobs();
+  renderAssets();
+  updateSelectionSummary();
+}
 async function deleteJob(jobId) {
   const epoch = state.epoch;
-  if (!jobId || !await confirmAction("Delete this scene?", "Its source video, artifacts, and share links will also be removed. This cannot be undone.", "Delete scene")) return;
+  if (!jobId || state.bulkDeleting || state.pendingJobDeletions.has(jobId)) return;
+  if (!await confirmAction("Delete this scene?", "Its source video, artifacts, and share links will also be removed. This cannot be undone.", "Delete scene")) return;
+  if (epoch !== state.epoch || state.bulkDeleting || state.pendingJobDeletions.has(jobId)) return;
+  state.pendingJobDeletions.add(jobId);
+  renderDeletionActions();
   try {
     await api(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
@@ -1682,6 +1715,11 @@ async function deleteJob(jobId) {
       ? `${message} Some lists couldn't refresh. Reload the page to update them.` : message);
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  } finally {
+    if (epoch === state.epoch) {
+      state.pendingJobDeletions.delete(jobId);
+      renderDeletionActions();
+    }
   }
 }
 byId("deleteButton").addEventListener("click", () => deleteJob(state.selectedId));
@@ -1722,7 +1760,7 @@ byId("copyShare").addEventListener("click", async () => {
   }
 });
 byId("bulkDeleteButton").addEventListener("click", async () => {
-  if (state.bulkDeleting) return;
+  if (state.bulkDeleting || hasPendingDeletion()) return;
   const epoch = state.epoch;
   const selection = {
     jobIds: [...state.selectedJobs],
@@ -1731,9 +1769,9 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
   };
   const total = Object.values(selection).reduce((sum, ids) => sum + ids.length, 0);
   if (!total || !await confirmAction("Remove selected items?", `${total} selected item${total === 1 ? "" : "s"} will be permanently removed, including linked files and shares.`, "Remove selected")) return;
-  if (epoch !== state.epoch || state.bulkDeleting) return;
+  if (epoch !== state.epoch || state.bulkDeleting || hasPendingDeletion()) return;
   state.bulkDeleting = true;
-  updateSelectionSummary();
+  renderDeletionActions();
   try {
     const result = await api("/api/bulk-delete", {
       method: "POST",
@@ -1757,7 +1795,7 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
   } finally {
-    if (epoch === state.epoch) { state.bulkDeleting = false; updateSelectionSummary(); }
+    if (epoch === state.epoch) { state.bulkDeleting = false; renderDeletionActions(); }
   }
 });
 

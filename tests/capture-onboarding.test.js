@@ -641,6 +641,16 @@ async function main() {
     await new Promise(setImmediate);
     assert.equal(h.state.revokedShares.size, 0, "A pending DELETE is not a confirmed revocation");
     assert.equal(h.requests.filter((request) => request.method === "DELETE").length, 1);
+    assert.equal(h.node("shareList").children[0].children[2].textContent, "Revoking…");
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true);
+    h.context.renderShares();
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true, "A list render preserves pending revocation");
+    assert.equal(h.node("shareList").children[1].children[2].disabled, false, "Another link remains revocable");
+    await h.context.revokeShare(shares[0]);
+    await h.node("bulkDeleteButton").events.get("click")();
+    assert.equal(h.node("confirmDialog").open, false, "Pending revocation blocks duplicate and bulk confirmation");
+    assert.equal(h.node("bulkDeleteButton").disabled, true);
+    assert.equal(h.requests.length, 1);
     if (outcome === "reset-delete") h.context.showLogin();
     mutation.resolve(outcome === "delete-rejected"
       ? new Response(JSON.stringify({ detail: "Revocation denied" }), { status: 403 })
@@ -651,6 +661,7 @@ async function main() {
       assert.equal(h.state.revokedShares.size, 0);
       if (outcome === "delete-rejected") {
         assert.equal(h.node("shareList").children[0].children[2].disabled, false);
+        assert.equal(h.node("shareList").children[0].children[2].textContent, "Revoke");
         assert.equal(h.state.selectedShares.size, 2);
         assert.equal(h.node("toast").textContent, "Revocation denied");
       } else assert.equal(h.node("toast").textContent, "");
@@ -662,6 +673,11 @@ async function main() {
     assert.equal(h.node("shareList").children[0].children[0].children[0].disabled, true);
     assert.equal(h.state.selectedShares.has("first"), false);
     assert.equal(h.state.selectedShares.has("other"), true);
+    assert.equal(h.node("shareList").children[0].children[2].textContent, "Revoked", "Acknowledgement takes precedence over pending refresh");
+    await h.context.revokeShare(shares[0]);
+    await h.node("bulkDeleteButton").events.get("click")();
+    assert.equal(h.node("confirmDialog").open, false, "Refresh retains cleanup coordination");
+    assert.equal(h.node("bulkDeleteButton").disabled, true);
     if (outcome === "reset-refresh") h.context.showLogin();
     if (outcome === "refresh-failure") inventory.reject(new Error("List unavailable"));
     else inventory.resolve({ shares: shares.map((share) => ({ ...share,
@@ -676,12 +692,71 @@ async function main() {
     assert.match(h.node("toast").textContent, outcome === "refresh-failure" ? /Share revoked.*couldn't refresh.*Refresh/ : /^Share revoked\.$/);
     assert.equal(h.node("shareList").children[0].children[2].disabled, true);
     assert.equal(h.node("shareList").children[1].children[2].disabled, false);
+    assert.equal(h.node("bulkDeleteButton").disabled, false, "The remaining selection becomes actionable after refresh settles");
     h.context.respond = async () => ({ shares, nextCursor: null });
     await h.context.loadShares({ append: true });
     assert.equal(h.node("shareList").children[0].children[2].disabled, true,
       "A stale paginated row cannot undo an acknowledged revocation");
     h.context.secureReset();
     assert.equal(h.state.revokedShares.size, 0, "Revocation knowledge is scoped to the current session");
+  }
+
+  for (const phase of ["mutation", "refresh"]) {
+    for (const outcome of ["accepted", "rejected"]) {
+      const h = harness(), old = deferred(), oldRead = deferred(), current = deferred();
+      const share = { id: "same-link", filename: "Kitchen.glb", expiresAt: 1e10, revokedAt: null };
+      h.state.shares = [share];
+      let mutations = 0;
+      h.context.respond = async (_path, options) => options.method === "DELETE"
+        ? (++mutations === 1 ? old.promise : current.promise) : mutations === 1 ? oldRead.promise : { shares: [share], nextCursor: null };
+      const oldPending = h.context.revokeShare(share); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      if (phase === "refresh") { old.resolve({ state: "revoked" }); await new Promise(setImmediate); }
+      h.context.showLogin(); h.context.showApp(user, "new-csrf", allowance("available")); h.state.shares = [share];
+      const newPending = h.context.revokeShare(share); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+      assert.equal(mutations, 2, "A new session can act on the same link");
+      const previous = phase === "mutation" ? old : oldRead;
+      if (outcome === "accepted") previous.resolve(phase === "mutation" ? { state: "revoked" } : { shares: [share], nextCursor: null });
+      else previous.reject(new Error("Old operation failed"));
+      await oldPending;
+      assert.equal(h.node("shareList").children[0].children[2].textContent, "Revoking…");
+      assert.equal(h.node("shareList").children[0].children[2].disabled, true, "Old completion cannot unlock the new request");
+      assert.equal(h.node("toast").textContent, "");
+      await h.context.revokeShare(share); assert.equal(h.node("confirmDialog").open, false); assert.equal(mutations, 2);
+      current.resolve({ state: "revoked" }); await newPending;
+      assert.equal(h.node("shareList").children[0].children[2].textContent, "Revoked");
+      assert.equal(h.node("toast").textContent, "Share revoked.");
+    }
+  }
+  {
+    const h = harness(), first = deferred(), second = deferred();
+    const shares = ["first", "second"].map(id => ({ id, filename: id + ".glb", expiresAt: 1e10, revokedAt: null }));
+    h.state.shares = shares;
+    let attempts = 0;
+    h.context.respond = async (path, options) => options.method !== "DELETE" ? { shares, nextCursor: null }
+      : path.endsWith("/first") ? first.promise : ++attempts === 1 ? second.promise : { state: "revoked" };
+    const firstPending = h.context.revokeShare(shares[0]); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+    const secondPending = h.context.revokeShare(shares[1]); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+    first.resolve({ state: "revoked" }); await firstPending;
+    assert.equal(h.node("shareList").children[0].children[2].textContent, "Revoked");
+    assert.equal(h.node("shareList").children[1].children[2].textContent, "Revoking…", "A different link stays pending");
+    second.resolve(new Response(JSON.stringify({ detail: "Try again" }), { status: 409 })); await secondPending;
+    assert.equal(h.node("shareList").children[1].children[2].disabled, false);
+    const retry = h.context.revokeShare(shares[1]); h.node("confirmAccept").events.get("click")(); await retry;
+    assert.equal(attempts, 2, "An explicit retry can follow a rejected revocation");
+    assert.equal(h.node("shareList").children[1].children[2].textContent, "Revoked");
+  }
+  {
+    const h = harness(), bulk = deferred();
+    const share = { id: "first", filename: "Kitchen.glb", expiresAt: 1e10, revokedAt: null };
+    h.state.shares = [share]; h.state.selectedShares.add(share.id); h.context.respond = async () => bulk.promise;
+    const pending = h.node("bulkDeleteButton").events.get("click")(); h.node("confirmAccept").events.get("click")(); await new Promise(setImmediate);
+    await h.context.revokeShare(share);
+    assert.equal(h.node("confirmDialog").open, false, "Bulk cleanup blocks individual revocation confirmation");
+    assert.equal(h.node("shareList").children[0].children[2].disabled, true);
+    assert.equal(h.requests.length, 1);
+    bulk.resolve(new Response(JSON.stringify({ detail: "Cleanup denied" }), { status: 403 })); await pending;
+    assert.equal(h.node("shareList").children[0].children[2].disabled, false);
+    assert.equal(h.node("shareList").children[0].children[0].children[0].checked, true);
   }
 
   {

@@ -8,6 +8,7 @@ const state = {
   selectedJobs: new Set(), selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(), bulkDeleting: false,
   pendingCancellations: new Set(),
   pendingJobDeletions: new Set(), pendingAssetDeletions: new Set(),
+  pendingShareRevocations: new Set(),
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -359,6 +360,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.pendingCancellations.clear();
   state.pendingJobDeletions.clear();
   state.pendingAssetDeletions.clear();
+  state.pendingShareRevocations.clear();
   state.bulkDeleting = false;
   state.selectedId = null;
   state.engine = null;
@@ -641,7 +643,7 @@ function updateSelectionSummary() {
     ? `${selected.join(" · ")} selected`
     : "Nothing selected";
   const button = byId("bulkDeleteButton");
-  button.disabled = state.bulkDeleting || hasPendingDeletion() || total === 0;
+  button.disabled = state.bulkDeleting || hasPendingCleanup() || total === 0;
   button.textContent = state.bulkDeleting ? "Removing…" : "Remove selected";
 }
 
@@ -708,13 +710,14 @@ function renderShares() {
   const now = Date.now() / 1000;
   state.shares.forEach((share) => {
     const inactive = state.revokedShares.has(share.id) || Boolean(share.revokedAt) || share.expiresAt <= now;
+    const pending = state.pendingShareRevocations.has(share.id);
     list.append(inventoryRow({
       id: share.id,
       name: share.filename,
       meta: inactive ? "Inactive" : `Expires ${formatDate(share.expiresAt)}`,
       selected: state.selectedShares.has(share.id),
-      disabled: inactive,
-      actionLabel: inactive ? "Revoked" : "Revoke",
+      disabled: inactive || pending || state.bulkDeleting,
+      actionLabel: inactive ? "Revoked" : pending ? "Revoking…" : "Revoke",
       onSelect: (checked) => {
         if (checked) state.selectedShares.add(share.id); else state.selectedShares.delete(share.id);
         updateSelectionSummary();
@@ -776,7 +779,7 @@ async function deleteAsset(asset) {
   if (!await confirmAction("Delete this upload?", `“${asset.name}” will be permanently removed.`, "Delete upload")) return;
   if (epoch !== state.epoch || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id)) return;
   state.pendingAssetDeletions.add(asset.id);
-  renderDeletionActions();
+  renderCleanupActions();
   try {
     await api(`/api/assets/${encodeURIComponent(asset.id)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
@@ -796,14 +799,18 @@ async function deleteAsset(asset) {
   } finally {
     if (epoch === state.epoch) {
       state.pendingAssetDeletions.delete(asset.id);
-      renderDeletionActions();
+      renderCleanupActions();
     }
   }
 }
 
 async function revokeShare(share) {
   const epoch = state.epoch;
+  if (state.bulkDeleting || state.pendingShareRevocations.has(share.id)) return;
   if (!await confirmAction("Revoke this link?", `The link to “${share.filename}” will stop working immediately.`, "Revoke link")) return;
+  if (epoch !== state.epoch || state.bulkDeleting || state.pendingShareRevocations.has(share.id)) return;
+  state.pendingShareRevocations.add(share.id);
+  renderCleanupActions();
   try {
     await api(`/api/shares/${encodeURIComponent(share.id)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
@@ -821,6 +828,11 @@ async function revokeShare(share) {
       : "Share revoked, but the list couldn't refresh. Use Refresh to update it.");
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
+  } finally {
+    if (epoch === state.epoch) {
+      state.pendingShareRevocations.delete(share.id);
+      renderCleanupActions();
+    }
   }
 }
 
@@ -1677,18 +1689,19 @@ byId("cancelButton").addEventListener("click", async () => {
     }
   }
 });
-function hasPendingDeletion() {
-  return state.pendingJobDeletions.size > 0 || state.pendingAssetDeletions.size > 0;
+function hasPendingCleanup() {
+  return state.pendingJobDeletions.size > 0 || state.pendingAssetDeletions.size > 0 || state.pendingShareRevocations.size > 0;
 }
 function renderDeleteButton() {
   const pending = state.pendingJobDeletions.has(state.selectedId);
   byId("deleteButton").disabled = state.bulkDeleting || pending;
   byId("deleteButton").textContent = pending ? "Deleting…" : "Delete";
 }
-function renderDeletionActions() {
+function renderCleanupActions() {
   renderDeleteButton();
   renderManagedJobs();
   renderAssets();
+  renderShares();
   updateSelectionSummary();
 }
 async function deleteJob(jobId) {
@@ -1697,7 +1710,7 @@ async function deleteJob(jobId) {
   if (!await confirmAction("Delete this scene?", "Its source video, artifacts, and share links will also be removed. This cannot be undone.", "Delete scene")) return;
   if (epoch !== state.epoch || state.bulkDeleting || state.pendingJobDeletions.has(jobId)) return;
   state.pendingJobDeletions.add(jobId);
-  renderDeletionActions();
+  renderCleanupActions();
   try {
     await api(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
@@ -1718,7 +1731,7 @@ async function deleteJob(jobId) {
   } finally {
     if (epoch === state.epoch) {
       state.pendingJobDeletions.delete(jobId);
-      renderDeletionActions();
+      renderCleanupActions();
     }
   }
 }
@@ -1760,7 +1773,7 @@ byId("copyShare").addEventListener("click", async () => {
   }
 });
 byId("bulkDeleteButton").addEventListener("click", async () => {
-  if (state.bulkDeleting || hasPendingDeletion()) return;
+  if (state.bulkDeleting || hasPendingCleanup()) return;
   const epoch = state.epoch;
   const selection = {
     jobIds: [...state.selectedJobs],
@@ -1769,9 +1782,9 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
   };
   const total = Object.values(selection).reduce((sum, ids) => sum + ids.length, 0);
   if (!total || !await confirmAction("Remove selected items?", `${total} selected item${total === 1 ? "" : "s"} will be permanently removed, including linked files and shares.`, "Remove selected")) return;
-  if (epoch !== state.epoch || state.bulkDeleting || hasPendingDeletion()) return;
+  if (epoch !== state.epoch || state.bulkDeleting || hasPendingCleanup()) return;
   state.bulkDeleting = true;
-  renderDeletionActions();
+  renderCleanupActions();
   try {
     const result = await api("/api/bulk-delete", {
       method: "POST",
@@ -1795,7 +1808,7 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
   } catch (error) {
     if (epoch === state.epoch && error?.name !== "AbortError") toast(error.message);
   } finally {
-    if (epoch === state.epoch) { state.bulkDeleting = false; renderDeletionActions(); }
+    if (epoch === state.epoch) { state.bulkDeleting = false; renderCleanupActions(); }
   }
 });
 

@@ -1389,17 +1389,29 @@ byId("loginForm").addEventListener("submit", async (event) => {
   button.textContent = "Signing in…";
   byId("token").removeAttribute("aria-invalid");
   byId("loginMessage").textContent = "Signing in…";
+  let signedInEpoch = null;
   try {
     const result = await api("/api/session", { method: "POST", json: { token: byId("token").value.trim() } });
     byId("token").value = "";
     showApp(result.user, result.csrfToken);
+    signedInEpoch = state.epoch;
+    byId("loginMessage").textContent = "";
     broadcastSession("session-changed");
     await Promise.all([refreshAccount(), loadJobs({ selectNewest: true }), loadInventory()]);
     byId("workspaceMain").focus({ preventScroll: true });
     window.scrollTo({ top: 0, behavior: "instant" });
   } catch (error) {
-    byId("loginMessage").textContent = error.message;
-    byId("token").setAttribute("aria-invalid", "true");
+    if (error?.name === "AbortError") return;
+    if (signedInEpoch !== null) {
+      if (signedInEpoch === state.epoch && !byId("appView").hidden) {
+        toast("Signed in, but the workspace couldn't finish loading. Reload this page to try again.");
+        byId("workspaceMain").focus({ preventScroll: true });
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    } else {
+      byId("loginMessage").textContent = error.message;
+      byId("token").setAttribute("aria-invalid", "true");
+    }
   } finally {
     button.disabled = false;
     button.textContent = "Continue";

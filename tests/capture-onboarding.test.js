@@ -4082,6 +4082,78 @@ async function main() {
     await h.node("refreshButton").events.get("click")();
     assert.equal(h.state.engine.available, false, "manual refresh updates account and capacity together");
   }
+  for (const outcome of ["success", "jobs-failure", "assets-failure", "shares-failure", "account-failure", "engines-failure", "rejected", "unauthorized", "expired", "reset-request", "reset-refresh"]) {
+    const h = harness("#signin"), pending = deferred();
+    h.context.showLogin();
+    h.node("token").value = "  synthetic-test-token  ";
+    const identity = { user: { ...user, accountType: "operator" }, csrfToken: "accepted-csrf" };
+    const unavailable = () => new Response(JSON.stringify({ detail: "Workspace read unavailable" }), { status: 503 });
+    h.context.respond = async (path, options) => {
+      if (path === "/api/session") {
+        assert.equal(options.method, "POST");
+        assert.equal(JSON.parse(options.body).token, "synthetic-test-token");
+        if (outcome === "reset-request") return pending.promise;
+        if (["rejected", "unauthorized"].includes(outcome)) {
+          return new Response(JSON.stringify({ detail: "Invalid workspace token" }), { status: outcome === "rejected" ? 403 : 401 });
+        }
+        return identity;
+      }
+      if (path === "/api/me") {
+        if (outcome === "account-failure") return unavailable();
+        if (outcome === "expired") return new Response("{}", { status: 401 });
+        return identity;
+      }
+      for (const kind of ["jobs", "assets", "shares"]) {
+        if (path.startsWith(`/api/${kind}?`)) {
+          if (kind === "jobs" && outcome === "reset-refresh") return pending.promise;
+          return outcome === `${kind}-failure` ? unavailable() : { [kind]: [], nextCursor: null };
+        }
+      }
+      throw new Error(path);
+    };
+    if (outcome === "engines-failure") h.context.engineResponse = async () => unavailable();
+    const entry = h.node("loginForm").events.get("submit")({ preventDefault() {},
+      currentTarget: { querySelector: () => h.node("loginButton") } });
+    if (outcome.startsWith("reset-")) {
+      await new Promise(setImmediate);
+      h.context.showLogin();
+      h.context.showApp(user, "current-csrf", allowance("available"));
+      h.context.toast("Current session feedback");
+      h.node("loginMessage").textContent = "Current sign-in message";
+      pending.resolve(outcome === "reset-request" ? identity : unavailable());
+    }
+    await entry;
+    assert.equal(h.node("loginButton").disabled, false);
+    assert.equal(h.requests.filter(request => request.path === "/api/session").length, 1);
+    if (outcome.endsWith("-failure")) {
+      assert.equal(h.node("appView").hidden, false);
+      assert.equal(h.state.csrf, "accepted-csrf", "A workspace read failure preserves the accepted session");
+      assert.equal(h.node("loginMessage").textContent, "");
+      assert.equal(h.node("token").getAttribute("aria-invalid"), undefined);
+      assert.equal(h.node("toast").hidden, false);
+      assert.match(h.node("toast").textContent, /Signed in, but the workspace couldn't finish loading.*Reload this page/);
+      assert.equal(h.node("workspaceMain").focusCount, 1);
+    } else if (["rejected", "unauthorized"].includes(outcome)) {
+      assert.equal(h.node("appView").hidden, true);
+      assert.equal(h.node("token").getAttribute("aria-invalid"), "true");
+      assert.match(h.node("loginMessage").textContent, outcome === "rejected" ? /Invalid workspace token/ : /Your session ended/);
+    } else if (outcome.startsWith("reset-")) {
+      assert.equal(h.state.csrf, "current-csrf");
+      assert.equal(h.node("toast").textContent, "Current session feedback");
+      assert.equal(h.node("loginMessage").textContent, "Current sign-in message");
+      assert.equal(h.node("token").getAttribute("aria-invalid"), undefined);
+      assert.equal(h.node("workspaceMain").focusCount, 0);
+    } else if (outcome === "expired") {
+      assert.equal(h.node("appView").hidden, true);
+      assert.equal(h.node("toast").textContent, "");
+      assert.equal(h.node("token").getAttribute("aria-invalid"), undefined);
+      assert.equal(h.node("workspaceMain").focusCount, 0);
+    } else {
+      assert.equal(h.node("appView").hidden, false);
+      assert.equal(h.node("loginMessage").textContent, "");
+      assert.equal(h.node("workspaceMain").focusCount, 1);
+    }
+  }
   for (const accountType of ["operator", "trial"]) {
     const h = harness(), capacity = deferred();
     const identity = { user: { ...user, accountType }, csrfToken: "csrf", reconstructionAllowance: null };

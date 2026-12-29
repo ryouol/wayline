@@ -4082,7 +4082,45 @@ async function main() {
     await h.node("refreshButton").events.get("click")();
     assert.equal(h.state.engine.available, false, "manual refresh updates account and capacity together");
   }
-  for (const outcome of ["success", "jobs-failure", "assets-failure", "shares-failure", "account-failure", "engines-failure", "rejected", "unauthorized", "expired", "reset-request", "reset-refresh"]) {
+  for (const failure of ["transport", "success-body", "error-body", "timeout"]) {
+    for (const reset of [false, true]) {
+      const h = harness(), deferredFailure = deferred();
+      h.context.respond = async () => {
+        if (failure === "transport" || failure === "timeout") return deferredFailure.promise;
+        const response = new Response("{}", { status: failure === "error-body" ? 403 : 200 });
+        response.json = () => deferredFailure.promise;
+        return response;
+      };
+      const pending = h.context.api("/api/session", { method: "POST", json: { token: "synthetic-token" } })
+        .catch(error => error);
+      await new Promise(setImmediate);
+      if (failure === "timeout") [...h.timers.values()].find(timer => timer.delay === 60000).callback();
+      if (reset) {
+        h.context.showLogin();
+        h.context.showApp(user, "current-csrf", allowance("available"));
+        h.context.toast("Current session feedback");
+      }
+      if (failure === "error-body") deferredFailure.resolve({ detail: "Request denied" });
+      else deferredFailure.reject(failure === "timeout" ? new DOMException("Timed out", "AbortError")
+        : new TypeError("Request or body failed"));
+      const error = await pending;
+      if (reset) {
+        assert.equal(error.name, "AbortError", `${failure} from an old session must be discarded`);
+        assert.equal(h.state.csrf, "current-csrf");
+        assert.equal(h.node("toast").textContent, "Current session feedback");
+      } else {
+        assert.match(error.message, failure === "timeout" ? /request timed out.*Refresh/ :
+          failure === "error-body" ? /Request denied/ : /Request or body failed/);
+        if (failure === "error-body") assert.equal(error.status, 403);
+      }
+      assert.equal(h.requests.length, 1, "An unkeyed sign-in request must not be replayed");
+      assert.equal(h.state.controllers.size, 0);
+      assert.equal(h.state.foregroundRequests.size, 0);
+      assert.equal([...h.timers.values()].some(timer => timer.delay === 60000), false,
+        "Settled requests release their deadline");
+    }
+  }
+  for (const outcome of ["success", "jobs-failure", "assets-failure", "shares-failure", "account-failure", "engines-failure", "rejected", "unauthorized", "expired", "reset-request", "reset-transport", "reset-refresh"]) {
     const h = harness("#signin"), pending = deferred();
     h.context.showLogin();
     h.node("token").value = "  synthetic-test-token  ";
@@ -4092,7 +4130,7 @@ async function main() {
       if (path === "/api/session") {
         assert.equal(options.method, "POST");
         assert.equal(JSON.parse(options.body).token, "synthetic-test-token");
-        if (outcome === "reset-request") return pending.promise;
+        if (["reset-request", "reset-transport"].includes(outcome)) return pending.promise;
         if (["rejected", "unauthorized"].includes(outcome)) {
           return new Response(JSON.stringify({ detail: "Invalid workspace token" }), { status: outcome === "rejected" ? 403 : 401 });
         }
@@ -4120,7 +4158,8 @@ async function main() {
       h.context.showApp(user, "current-csrf", allowance("available"));
       h.context.toast("Current session feedback");
       h.node("loginMessage").textContent = "Current sign-in message";
-      pending.resolve(outcome === "reset-request" ? identity : unavailable());
+      if (outcome === "reset-transport") pending.reject(new TypeError("Old transport failure"));
+      else pending.resolve(outcome === "reset-request" ? identity : unavailable());
     }
     await entry;
     assert.equal(h.node("loginButton").disabled, false);

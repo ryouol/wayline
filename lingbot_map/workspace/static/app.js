@@ -82,6 +82,7 @@ async function api(path, options = {}) {
   if (!options.background) state.foregroundRequests.add(controller);
   renderRequestStatus();
   let timedOut = false, outcomeUnknown = false;
+  let sessionEndedEpoch = null;
   const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs || 60000);
   const retryTransport = async (error, attempt) => {
     // A later admission error cannot establish what the original attempt did.
@@ -114,6 +115,7 @@ async function api(path, options = {}) {
       if (response.status === 401) {
         broadcastSession("signed-out");
         showLogin();
+        sessionEndedEpoch = state.epoch;
         throw new Error("Your session ended. Sign in again.");
       }
       if (options.idempotent && response.status === 409) {
@@ -166,6 +168,11 @@ async function api(path, options = {}) {
     }
     throw new Error("The request did not receive a response.");
   } catch (error) {
+    // Failed fetches and body reads must obey the same session boundary as successes.
+    // Keep the 401 message when this request itself ended the current session.
+    if (requestEpoch !== state.epoch && sessionEndedEpoch !== state.epoch) {
+      throw new DOMException("Stale session response", "AbortError");
+    }
     if (timedOut) throw new Error("The request timed out. Refresh to check its status before trying again.");
     throw error;
   } finally {

@@ -173,6 +173,63 @@ function harness(search = "", storage = new Map()) {
 }
 
 async function main() {
+  for (const action of ["sign-out", "share"]) {
+    for (const outcome of ["success", "rejected", "expired", "reset-success", "reset-transport", "new-success", "new-transport", "new-body", "cancelled", "timeout", ...(action === "share" ? ["reset-refresh", "new-refresh", "refresh-failure"] : [])]) {
+      const h = harness(), response = deferred();
+      const button = h.node(action === "share" ? "shareButton" : "logoutButton");
+      h.node("shareButton").dataset.artifactId = "old-artifact";
+      h.node("detailTitle").textContent = "Kitchen walkthrough";
+      const refresh = outcome.endsWith("refresh") || outcome === "refresh-failure";
+      h.context.respond = async (path) => {
+        if (path.startsWith("/api/shares?")) return refresh ? response.promise : { shares: [], nextCursor: null };
+        assert.equal(path, action === "share" ? "/api/artifacts/old-artifact/shares" : "/api/session");
+        if (refresh) return { url: "/s#fixture-link" };
+        if (outcome === "new-body") {
+          const result = new Response("{}", { status: 200 });
+          result.json = () => response.promise;
+          return result;
+        }
+        return response.promise;
+      };
+      const pending = button.events.get("click")();
+      await new Promise(setImmediate);
+      assert.equal(button.disabled, true);
+      await button.events.get("click")();
+      assert.equal(h.requests.filter(r => r.method !== "GET").length, 1, "Repeated clicks cannot duplicate the mutation");
+      const stale = outcome.startsWith("reset-") || outcome.startsWith("new-");
+      if (stale) {
+        h.context.showLogin();
+        if (outcome.startsWith("new-")) h.context.showApp(user, "current-csrf", allowance("available"));
+      }
+      h.context.toast("Current session feedback");
+      if (outcome === "timeout") [...h.timers.values()].find(t => t.delay === 60000).callback();
+      if (outcome.endsWith("transport") || outcome === "new-body") response.reject(new TypeError("Old request failure"));
+      else if (["cancelled", "timeout"].includes(outcome)) response.reject(new DOMException("Cancelled", "AbortError"));
+      else if (["rejected", "refresh-failure", "expired"].includes(outcome)) response.resolve(new Response(JSON.stringify({ detail: "Current request denied" }), { status: outcome === "expired" ? 401 : 403 }));
+      else response.resolve(refresh ? { shares: [], nextCursor: null } : { url: "/s#fixture-link" });
+      await pending;
+      assert.equal(button.disabled, false);
+      assert.equal(h.state.foregroundRequests.size, 0);
+      assert.equal(h.requests.filter(r => r.method !== "GET").length, 1);
+      if (stale || outcome === "cancelled") {
+        assert.equal(h.node("toast").textContent, "Current session feedback", `${action} ${outcome} cannot replace newer feedback`);
+        assert.equal(h.node("shareDialog").open, false);
+        if (stale) assert.equal(h.state.csrf, outcome.startsWith("new-") ? "current-csrf" : "");
+      } else if (["rejected", "refresh-failure"].includes(outcome)) {
+        assert.match(h.node("toast").textContent, /Current request denied/);
+        assert.equal(h.node("appView").hidden, false);
+      } else if (outcome === "timeout") assert.match(h.node("toast").textContent, /request timed out.*Refresh/);
+      else if (outcome === "expired") {
+        assert.equal(h.node("appView").hidden, true);
+        assert.equal(h.node("toast").textContent, action === "share" ? "Your session ended. Sign in again." : "");
+      } else if (action === "share") {
+        assert.equal(h.node("shareDialog").open, true);
+        assert.equal(h.node("shareUrl").value, "https://example.test/s#fixture-link");
+        assert.equal(h.node("shareSceneName").textContent, "Kitchen walkthrough");
+      } else assert.equal(h.node("appView").hidden, true);
+    }
+  }
+
   for (const responseState of ["cancelled", "cancelling"]) {
     for (const outcome of ["success", "refresh-failure", "detail-failure", "rejected", "switch-selection", "reset-mutation", "reset-refresh"]) {
       const h = harness(), mutation = deferred(), refresh = deferred();

@@ -1436,7 +1436,7 @@ byId("logoutButton").addEventListener("click", async () => {
     history.replaceState(null, "", location.pathname);
     showLogin();
   } catch (error) {
-    if (!byId("appView").hidden) toast(`Sign out failed: ${error.message}`);
+    if (error?.name !== "AbortError" && !byId("appView").hidden) toast(`Sign out failed: ${error.message}`);
   } finally {
     button.disabled = false;
     button.textContent = "Sign out";
@@ -1775,7 +1775,7 @@ byId("shareButton").addEventListener("click", async () => {
       ? `Link expires ${formatDate(result.expiresAt)}.` : "This link lasts up to 24 hours.";
     openDialog(byId("shareDialog"));
     await loadShares();
-  } catch (error) { toast(error.message); }
+  } catch (error) { if (error?.name !== "AbortError") toast(error.message); }
   finally { button.disabled = false; }
 });
 byId("copyShare").addEventListener("click", async () => {

@@ -12,7 +12,7 @@ dependencies = [
     "modal==1.7.0",
     "opencv-python-headless==5.1.0.95",
     "python-multipart==0.0.32",
-    "requests==2.33.0",
+    "requests==2.34.2",
     "uvicorn==0.52.4",
 ]
 
@@ -29,7 +29,7 @@ research = [
 vis = [
     "matplotlib==3.8.4",
     "onnxruntime==1.22.1",
-    "requests==2.33.0",
+    "requests==2.34.2",
     "trimesh==5.1.0",
     "viser==0.2.23",
 ]
@@ -41,7 +41,6 @@ dev = [
     "pytest==9.0.3",
     "ruff==0.14.13",
     "setuptools==83.0.0",
-    "types-requests==2.33.0.20261030",
     "wheel==0.46.3",
 ]
 

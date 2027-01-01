@@ -702,7 +702,7 @@ function renderAssets() {
       name: asset.name,
       meta: accepted ? `${metadata} · Deletion accepted` : deleteBlocked ? `${metadata} · ${asset.deleteBlockedReason}` : metadata,
       selected: state.selectedAssets.has(asset.id),
-      disabled: accepted || deleteBlocked || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id),
+      disabled: deleteBlocked || accepted || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id),
       actionLabel: accepted ? "Deletion accepted" : state.pendingAssetDeletions.has(asset.id) ? "Deleting…" : deleteBlocked ? `Linked to ${asset.linkedJobCount}` : "Delete",
       onSelect: (checked) => {
         if (state.acceptedAssetDeletions.has(asset.id)) return;

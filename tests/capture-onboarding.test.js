@@ -382,6 +382,80 @@ async function main() {
     assert.equal(submissions, 2, "A settled failure allows an explicit retry");
     assert.equal(h.node("toast").textContent, "Cancellation requested for “Kitchen”. Processing may still be stopping.");
   }
+  for (const refreshOutcome of ["failed", "stale"]) {
+    const h = harness(), late = deferred();
+    const asset = { id: "accepted-upload", name: "Kitchen.mp4", deletable: true, sizeBytes: 1024, createdAt: 1 };
+    h.state.assets = [asset]; h.state.selectedAssets.add(asset.id); h.context.renderAssets();
+    const oldSelector = h.node("assetList").children[0].children[0].children[0];
+    let reads = 0;
+    h.context.respond = async (_path, options) => {
+      if (options.method === "DELETE") return { state: "deleting" };
+      if (++reads === 1) return late.promise;
+      if (refreshOutcome === "failed") throw new Error("List unavailable");
+      return { assets: [{ ...asset }], nextCursor: "next" };
+    };
+    const oldRead = h.context.loadAssets();
+    const pending = h.context.deleteAsset(asset); h.node("confirmAccept").events.get("click")(); await pending;
+    const assertAccepted = () => {
+      const row = h.node("assetList").children[0];
+      assert.equal(row.children[2].textContent, "Deletion accepted");
+      assert.equal(row.children[2].disabled, true);
+      assert.equal(row.children[0].children[0].disabled, true);
+      assert.equal(row.children[0].children[0].checked, false);
+      assert.match(row.children[1].children[1].textContent, /Deletion accepted/);
+      assert.equal(h.state.selectedAssets.size, 0);
+    };
+    assertAccepted();
+    oldSelector.checked = true; oldSelector.events.get("change")();
+    assert.equal(h.state.selectedAssets.size, 0, "An old row callback cannot reselect an accepted deletion");
+    late.resolve({ assets: [{ ...asset }], nextCursor: "next" }); await oldRead;
+    assertAccepted();
+    h.context.respond = async () => ({ assets: [{ ...asset }], nextCursor: null });
+    await h.context.loadAssets({ append: true }); assertAccepted();
+    await h.context.deleteAsset(asset);
+    await h.node("bulkDeleteButton").events.get("click")();
+    assert.equal(h.node("confirmDialog").open, false);
+    assert.equal(h.requests.filter(r => r.method === "DELETE").length, 1, "Acknowledged deletion cannot be resubmitted");
+    h.context.respond = async () => ({ assets: [], nextCursor: null });
+    await h.context.loadAssets(); assert.equal(h.node("assetList").children.length, 0);
+    h.context.showLogin(); h.context.showApp(user, "new-csrf", allowance("available"));
+    assert.equal(h.state.acceptedAssetDeletions.size, 0);
+    h.state.assets = [asset]; h.context.renderAssets();
+    assert.equal(h.node("assetList").children[0].children[2].disabled, false, "Acknowledgement does not leak across sessions");
+  }
+  for (const refreshOutcome of ["failed", "stale"]) {
+    const h = harness(), refresh = deferred();
+    const assets = ["accepted", "rejected"].map(id => ({ id, name: `${id}.mp4`, deletable: true }));
+    h.state.assets = assets; assets.forEach(a => h.state.selectedAssets.add(a.id));
+    h.context.respond = async (path, options) => {
+      if (options.method === "POST") return { accepted: { jobs: [], assets: ["accepted"], shares: [] }, errors: { rejected: "Linked upload" } };
+      if (path.startsWith("/api/assets")) return refresh.promise;
+      return { jobs: [], shares: [], nextCursor: null };
+    };
+    const pending = h.node("bulkDeleteButton").events.get("click")(); h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assert.equal(h.node("assetList").children[0].children[2].textContent, "Deletion accepted", "Bulk acknowledgement is visible before refresh settles");
+    if (refreshOutcome === "failed") refresh.reject(new Error("List unavailable"));
+    else refresh.resolve({ assets, nextCursor: null });
+    await pending;
+    assert.equal(h.node("assetList").children[0].children[2].disabled, true);
+    assert.equal(h.node("assetList").children[1].children[2].disabled, false);
+    assert.deepEqual([...h.state.selectedAssets], ["rejected"]);
+    assert.deepEqual([...h.state.acceptedAssetDeletions], ["accepted"]);
+    assert.match(h.node("toast").textContent, /Cleanup accepted with 1 record error/);
+  }
+  {
+    const h = harness(), asset = { id: "uncertain", name: "Room.mp4", deletable: true };
+    h.state.assets = [asset]; h.state.selectedAssets.add(asset.id);
+    h.context.respond = async () => { throw new Error("Connection lost"); };
+    const pending = h.context.deleteAsset(asset); h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    const retry = [...h.timers.values()].find(timer => timer.delay === 250);
+    assert.ok(retry); retry.callback(); await pending;
+    assert.equal(h.state.acceptedAssetDeletions.size, 0, "An uncertain transport outcome is not an acknowledgement");
+    assert.equal(h.state.selectedAssets.has(asset.id), true);
+    assert.equal(h.node("assetList").children[0].children[2].disabled, false);
+  }
   for (const kind of ["scene", "upload"]) {
     for (const outcome of ["accepted", "rejected", "reset-mutation", "reset-refresh"]) {
       const h = harness(), mutation = deferred(), refresh = deferred();
@@ -456,6 +530,7 @@ async function main() {
       if (outcome.startsWith("reset")) {
         assert.equal(h.node("toast").textContent, "Current session feedback");
         assert.equal(h.state.selectedId, "new-scene");
+        assert.equal(h.state.acceptedAssetDeletions.size, 0);
       } else {
         assert.match(h.node("toast").textContent, /deletion accepted|Deletion accepted/);
         assert.match(h.node("toast").textContent, /couldn't refresh/);
@@ -509,7 +584,7 @@ async function main() {
       assert.equal(h.requests.filter(r => r.method === "DELETE").length, 3, "A settled failure permits explicit retry");
       assert.equal(h.node("toast").textContent, "Try again");
       second.resolve({ state: "deleting" }); await secondPending;
-      assert.equal(h.node(list).children[1].children[2].disabled, false);
+      assert.equal(h.node(list).children[1].children[2].disabled, kind === "upload");
     }
     {
       const h = harness(), bulk = deferred();

@@ -8,6 +8,7 @@ const source = fs.readFileSync(require.resolve("../lingbot_map/workspace/static/
 const state = {
   assets: [], shares: [], assetCursor: null, shareCursor: null,
   selectedAssets: new Set(), selectedShares: new Set(), revokedShares: new Set(),
+  acceptedAssetDeletions: new Set(),
 };
 let response;
 const context = vm.createContext({
@@ -31,6 +32,15 @@ vm.runInContext(source.slice(source.indexOf("function mergeInventoryRows("), sou
   assert.deepEqual([...state.selectedAssets], ["keep"]);
   assert.equal(state.assets.length, 3);
   assert.equal(state.assets.find((row) => row.id === "linked").deletable, false);
+
+  state.acceptedAssetDeletions.add("accepted");
+  for (const append of [false, true]) {
+    state.selectedAssets = new Set(["accepted", "other"]);
+    response = { assets: [{ id: "accepted", deletable: true }, { id: "other", deletable: true }], nextCursor: "more" };
+    await context.loadAssets({ append });
+    assert.deepEqual([...state.selectedAssets], ["other"], "Stale pages cannot reselect an accepted upload deletion");
+    assert.equal(state.assetCursor, "more", "Acknowledgement must not discard pagination");
+  }
 
   const future = Date.now() / 1000 + 3600;
   state.selectedShares = new Set(["removed", "expired", "revoked", "active"]);

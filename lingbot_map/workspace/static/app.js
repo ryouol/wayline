@@ -9,6 +9,7 @@ const state = {
   pendingCancellations: new Set(),
   pendingJobDeletions: new Set(), pendingAssetDeletions: new Set(),
   pendingShareRevocations: new Set(),
+  acceptedAssetDeletions: new Set(),
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -364,6 +365,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.selectedAssets.clear();
   state.selectedShares.clear();
   state.revokedShares.clear();
+  state.acceptedAssetDeletions.clear();
   state.pendingCancellations.clear();
   state.pendingJobDeletions.clear();
   state.pendingAssetDeletions.clear();
@@ -692,16 +694,18 @@ function renderAssets() {
   list.replaceChildren();
   byId("emptyAssets").hidden = state.assets.length > 0;
   state.assets.forEach((asset) => {
+    const accepted = state.acceptedAssetDeletions.has(asset.id);
     const deleteBlocked = !asset.deletable;
     const metadata = `${formatBytes(asset.sizeBytes)} · ${formatDate(asset.createdAt)}`;
     list.append(inventoryRow({
       id: asset.id,
       name: asset.name,
-      meta: deleteBlocked ? `${metadata} · ${asset.deleteBlockedReason}` : metadata,
+      meta: accepted ? `${metadata} · Deletion accepted` : deleteBlocked ? `${metadata} · ${asset.deleteBlockedReason}` : metadata,
       selected: state.selectedAssets.has(asset.id),
-      disabled: deleteBlocked || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id),
-      actionLabel: state.pendingAssetDeletions.has(asset.id) ? "Deleting…" : deleteBlocked ? `Linked to ${asset.linkedJobCount}` : "Delete",
+      disabled: accepted || deleteBlocked || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id),
+      actionLabel: accepted ? "Deletion accepted" : state.pendingAssetDeletions.has(asset.id) ? "Deleting…" : deleteBlocked ? `Linked to ${asset.linkedJobCount}` : "Delete",
       onSelect: (checked) => {
+        if (state.acceptedAssetDeletions.has(asset.id)) return;
         if (checked) state.selectedAssets.add(asset.id); else state.selectedAssets.delete(asset.id);
         updateSelectionSummary();
       },
@@ -745,7 +749,7 @@ async function loadAssets({ append = false } = {}) {
   if (append && state.assetCursor) query.set("cursor", state.assetCursor);
   const result = await api(`/api/assets?${query}`);
   state.assets = append ? mergeInventoryRows(state.assets, result.assets) : result.assets;
-  const deletableIds = new Set(state.assets.filter((asset) => asset.deletable).map((asset) => asset.id));
+  const deletableIds = new Set(state.assets.filter((asset) => asset.deletable && !state.acceptedAssetDeletions.has(asset.id)).map((asset) => asset.id));
   state.selectedAssets.forEach((id) => {
     if (!deletableIds.has(id)) state.selectedAssets.delete(id);
   });
@@ -778,18 +782,19 @@ async function loadInventory() {
 
 async function deleteAsset(asset) {
   const epoch = state.epoch;
-  if (state.bulkDeleting || state.pendingAssetDeletions.has(asset.id)) return;
+  if (state.bulkDeleting || state.pendingAssetDeletions.has(asset.id) || state.acceptedAssetDeletions.has(asset.id)) return;
   if (!asset.deletable) {
     toast(asset.deleteBlockedReason);
     return;
   }
   if (!await confirmAction("Delete this upload?", `“${asset.name}” will be permanently removed.`, "Delete upload")) return;
-  if (epoch !== state.epoch || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id)) return;
+  if (epoch !== state.epoch || state.bulkDeleting || state.pendingAssetDeletions.has(asset.id) || state.acceptedAssetDeletions.has(asset.id)) return;
   state.pendingAssetDeletions.add(asset.id);
   renderCleanupActions();
   try {
     await api(`/api/assets/${encodeURIComponent(asset.id)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
+    state.acceptedAssetDeletions.add(asset.id);
     state.selectedAssets.delete(asset.id);
     renderAssets();
     updateSelectionSummary();
@@ -1817,6 +1822,8 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
       state.selectedShares.delete(id);
     });
     result.accepted.shares.forEach((id) => state.revokedShares.add(id));
+    result.accepted.assets.forEach((id) => state.acceptedAssetDeletions.add(id));
+    renderAssets();
     renderShares();
     updateSelectionSummary();
     const refresh = await Promise.allSettled([loadJobs({ selectNewest: true }), loadAssets(), loadShares()]);

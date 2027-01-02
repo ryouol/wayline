@@ -9,7 +9,7 @@ const state = {
   pendingCancellations: new Set(),
   pendingJobDeletions: new Set(), pendingAssetDeletions: new Set(),
   pendingShareRevocations: new Set(),
-  acceptedAssetDeletions: new Set(),
+  acceptedAssetDeletions: new Set(), acceptedJobDeletions: new Set(),
   jobsRenderKey: "", jobCheckOffset: 0, accountType: "operator", config: null,
   reconstructionAllowance: null, accountRefresh: null, uploading: false, captureCheck: null,
   capturePreviewUrl: null, retention: null, submissionTiming: null, detailCache: null, pendingResearch: null, pendingUpload: null,
@@ -366,6 +366,7 @@ function secureReset({ preserveRecovery = false } = {}) {
   state.selectedShares.clear();
   state.revokedShares.clear();
   state.acceptedAssetDeletions.clear();
+  state.acceptedJobDeletions.clear();
   state.pendingCancellations.clear();
   state.pendingJobDeletions.clear();
   state.pendingAssetDeletions.clear();
@@ -568,11 +569,12 @@ function renderManagedJobs() {
   jobs.forEach((job) => list.append(inventoryRow({
     id: job.id,
     name: job.displayName,
-    meta: `${job.state} · ${expiryLabel(job) || formatDate(job.createdAt)}`,
-    selected: state.selectedJobs.has(job.id),
-    disabled: state.bulkDeleting || state.pendingJobDeletions.has(job.id),
-    actionLabel: state.pendingJobDeletions.has(job.id) ? "Deleting…" : "Delete",
+    meta: `${state.acceptedJobDeletions.has(job.id) ? "Deletion accepted" : job.state} · ${expiryLabel(job) || formatDate(job.createdAt)}`,
+    selected: state.selectedJobs.has(job.id) && !state.acceptedJobDeletions.has(job.id),
+    disabled: state.bulkDeleting || state.pendingJobDeletions.has(job.id) || state.acceptedJobDeletions.has(job.id),
+    actionLabel: state.acceptedJobDeletions.has(job.id) ? "Deletion accepted" : state.pendingJobDeletions.has(job.id) ? "Deleting…" : "Delete",
     onSelect: (checked) => {
+      if (state.acceptedJobDeletions.has(job.id)) return;
       if (checked) state.selectedJobs.add(job.id); else state.selectedJobs.delete(job.id);
       updateSelectionSummary();
     },
@@ -626,7 +628,7 @@ async function loadJobs({ selectNewest = false, append = false, preserveLoaded =
   }
   // A bookmark can point beyond this page; its authenticated detail request decides availability.
   const jobIds = new Set(state.jobs.map((job) => job.id));
-  state.selectedJobs.forEach((id) => { if (!jobIds.has(id) && !append) state.selectedJobs.delete(id); });
+  state.selectedJobs.forEach((id) => { if ((!jobIds.has(id) && !append) || state.acceptedJobDeletions.has(id)) state.selectedJobs.delete(id); });
   renderJobs();
   updateSelectionSummary();
   const unobservedCompletion = state.reconstructionAllowance?.state === "processing"
@@ -1718,8 +1720,9 @@ function hasPendingCleanup() {
 }
 function renderDeleteButton() {
   const pending = state.pendingJobDeletions.has(state.selectedId);
-  byId("deleteButton").disabled = state.bulkDeleting || pending;
-  byId("deleteButton").textContent = pending ? "Deleting…" : "Delete";
+  const accepted = state.acceptedJobDeletions.has(state.selectedId);
+  byId("deleteButton").disabled = state.bulkDeleting || pending || accepted;
+  byId("deleteButton").textContent = accepted ? "Deletion accepted" : pending ? "Deleting…" : "Delete";
 }
 function renderCleanupActions() {
   renderDeleteButton();
@@ -1730,14 +1733,15 @@ function renderCleanupActions() {
 }
 async function deleteJob(jobId) {
   const epoch = state.epoch;
-  if (!jobId || state.bulkDeleting || state.pendingJobDeletions.has(jobId)) return;
+  if (!jobId || state.bulkDeleting || state.pendingJobDeletions.has(jobId) || state.acceptedJobDeletions.has(jobId)) return;
   if (!await confirmAction("Delete this scene?", "Its source video, artifacts, and share links will also be removed. This cannot be undone.", "Delete scene")) return;
-  if (epoch !== state.epoch || state.bulkDeleting || state.pendingJobDeletions.has(jobId)) return;
+  if (epoch !== state.epoch || state.bulkDeleting || state.pendingJobDeletions.has(jobId) || state.acceptedJobDeletions.has(jobId)) return;
   state.pendingJobDeletions.add(jobId);
   renderCleanupActions();
   try {
     await api(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE", idempotent: true });
     if (epoch !== state.epoch) return;
+    state.acceptedJobDeletions.add(jobId);
     state.jobs = state.jobs.filter((job) => job.id !== jobId);
     state.selectedJobs.delete(jobId);
     const deletedSelection = state.selectedId === jobId;
@@ -1823,9 +1827,8 @@ byId("bulkDeleteButton").addEventListener("click", async () => {
     });
     result.accepted.shares.forEach((id) => state.revokedShares.add(id));
     result.accepted.assets.forEach((id) => state.acceptedAssetDeletions.add(id));
-    renderAssets();
-    renderShares();
-    updateSelectionSummary();
+    result.accepted.jobs.forEach((id) => state.acceptedJobDeletions.add(id));
+    renderCleanupActions();
     const refresh = await Promise.allSettled([loadJobs({ selectNewest: true }), loadAssets(), loadShares()]);
     const failures = Object.keys(result.errors).length;
     const message = failures ? `Cleanup accepted with ${failures} record error${failures === 1 ? "" : "s"}.` : "Cleanup accepted.";

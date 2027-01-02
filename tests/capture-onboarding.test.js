@@ -456,6 +456,90 @@ async function main() {
     assert.equal(h.state.selectedAssets.has(asset.id), true);
     assert.equal(h.node("assetList").children[0].children[2].disabled, false);
   }
+  for (const refreshOutcome of ["failed", "stale"]) {
+    const h = harness(), late = deferred();
+    const job = { id: "accepted-scene", displayName: "Kitchen", state: "failed", createdAt: 1 };
+    h.state.jobs = [job]; h.state.selectedJobs.add(job.id); h.context.renderJobs();
+    const oldSelector = h.node("managementJobList").children[0].children[0].children[0];
+    let reads = 0;
+    h.context.respond = async (path, options) => {
+      if (options.method === "DELETE") return { state: "deleting" };
+      if (path.startsWith("/api/jobs?")) {
+        if (++reads === 1) return late.promise;
+        if (refreshOutcome === "failed") throw new Error("List unavailable");
+        return { jobs: [{ ...job }], nextCursor: "next" };
+      }
+      return { assets: [], shares: [], nextCursor: null };
+    };
+    const oldRead = h.context.loadJobs();
+    const pending = h.context.deleteJob(job.id); h.node("confirmAccept").events.get("click")(); await pending;
+    late.resolve({ jobs: [{ ...job }], nextCursor: "next" }); await oldRead;
+    const assertAccepted = () => {
+      const row = h.node("managementJobList").children[0];
+      assert.equal(row.children[2].textContent, "Deletion accepted");
+      assert.equal(row.children[2].disabled, true);
+      assert.equal(row.children[0].children[0].disabled, true);
+      assert.equal(row.children[0].children[0].checked, false);
+      assert.match(row.children[1].children[1].textContent, /Deletion accepted/);
+      assert.equal(h.state.selectedJobs.size, 0);
+    };
+    assertAccepted();
+    assert.deepEqual([...h.state.acceptedJobDeletions], [job.id]);
+    oldSelector.checked = true; oldSelector.events.get("change")();
+    assert.equal(h.state.selectedJobs.size, 0, "A stale checkbox cannot reselect an accepted scene deletion");
+    h.context.respond = async () => ({ jobs: [{ ...job }], nextCursor: null });
+    await h.context.loadJobs({ append: true }); assertAccepted();
+    h.state.selectedId = job.id; h.context.renderDeleteButton();
+    assert.equal(h.node("deleteButton").disabled, true);
+    assert.equal(h.node("deleteButton").textContent, "Deletion accepted");
+    await h.context.deleteJob(job.id);
+    await h.node("bulkDeleteButton").events.get("click")();
+    assert.equal(h.node("confirmDialog").open, false);
+    assert.equal(h.requests.filter(r => r.method === "DELETE").length, 1);
+    h.state.selectedId = null;
+    h.context.respond = async () => ({ jobs: [], nextCursor: null });
+    await h.context.loadJobs(); assert.equal(h.node("managementJobList").children.length, 0);
+    h.context.showLogin(); h.context.showApp(user, "new-csrf", allowance("available"));
+    assert.equal(h.state.acceptedJobDeletions.size, 0);
+    h.state.jobs = [job]; h.context.renderJobs();
+    assert.equal(h.node("managementJobList").children[0].children[2].disabled, false);
+  }
+  for (const refreshOutcome of ["failed", "stale"]) {
+    const h = harness(), refresh = deferred();
+    const jobs = ["accepted", "rejected"].map(id => ({ id, displayName: id, state: "failed" }));
+    h.state.jobs = jobs; jobs.forEach(j => h.state.selectedJobs.add(j.id));
+    h.state.selectedId = "accepted";
+    h.context.respond = async (path, options) => {
+      if (options.method === "POST") return { accepted: { jobs: ["accepted"], assets: [], shares: [] }, errors: { rejected: "Unavailable" } };
+      if (path.startsWith("/api/jobs?")) return refresh.promise;
+      if (path.startsWith("/api/jobs/")) return jobs[0];
+      return { assets: [], shares: [], nextCursor: null };
+    };
+    const pending = h.node("bulkDeleteButton").events.get("click")(); h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    assert.equal(h.node("managementJobList").children[0].children[2].textContent, "Deletion accepted");
+    assert.equal(h.node("deleteButton").textContent, "Deletion accepted", "Selected-scene acknowledgement is immediate");
+    if (refreshOutcome === "failed") refresh.reject(new Error("List unavailable"));
+    else refresh.resolve({ jobs, nextCursor: null });
+    await pending;
+    assert.equal(h.node("managementJobList").children[0].children[2].disabled, true);
+    assert.equal(h.node("managementJobList").children[1].children[2].disabled, false);
+    assert.deepEqual([...h.state.selectedJobs], ["rejected"]);
+    assert.deepEqual([...h.state.acceptedJobDeletions], ["accepted"]);
+    assert.match(h.node("toast").textContent, /Cleanup accepted with 1 record error/);
+  }
+  {
+    const h = harness(), job = { id: "uncertain", displayName: "Room", state: "failed" };
+    h.state.jobs = [job]; h.state.selectedJobs.add(job.id);
+    h.context.respond = async () => { throw new Error("Connection lost"); };
+    const pending = h.context.deleteJob(job.id); h.node("confirmAccept").events.get("click")();
+    await new Promise(setImmediate);
+    const retry = [...h.timers.values()].find(timer => timer.delay === 250);
+    assert.ok(retry); retry.callback(); await pending;
+    assert.equal(h.state.acceptedJobDeletions.size, 0, "An uncertain outcome is not acknowledgement");
+    assert.equal(h.state.selectedJobs.has(job.id), true);
+    assert.equal(h.node("managementJobList").children[0].children[2].disabled, false);
+  }
   for (const kind of ["scene", "upload"]) {
     for (const outcome of ["accepted", "rejected", "reset-mutation", "reset-refresh"]) {
       const h = harness(), mutation = deferred(), refresh = deferred();
@@ -531,6 +615,7 @@ async function main() {
         assert.equal(h.node("toast").textContent, "Current session feedback");
         assert.equal(h.state.selectedId, "new-scene");
         assert.equal(h.state.acceptedAssetDeletions.size, 0);
+        assert.equal(h.state.acceptedJobDeletions.size, 0);
       } else {
         assert.match(h.node("toast").textContent, /deletion accepted|Deletion accepted/);
         assert.match(h.node("toast").textContent, /couldn't refresh/);
@@ -584,7 +669,8 @@ async function main() {
       assert.equal(h.requests.filter(r => r.method === "DELETE").length, 3, "A settled failure permits explicit retry");
       assert.equal(h.node("toast").textContent, "Try again");
       second.resolve({ state: "deleting" }); await secondPending;
-      assert.equal(h.node(list).children[1].children[2].disabled, kind === "upload");
+      assert.equal(h.node(list).children[1].children[2].disabled, true, "Accepted deletion stays inactive after a stale refresh");
+      assert.equal(h.node(list).children[1].children[2].textContent, "Deletion accepted");
     }
     {
       const h = harness(), bulk = deferred();
